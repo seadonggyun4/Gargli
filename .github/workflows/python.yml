@@ -1,5 +1,16 @@
 name: Gargli QA
-on: [push, pull_request]
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: macOS 15 runner for the full Python and browser suite
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-15-intel
 permissions:
   contents: read
 
@@ -11,7 +22,7 @@ jobs:
           # These images have Chromium builds in the example's locked Playwright version.
           - os: ubuntu-24.04
             python: '3.11'
-          - os: macos-15
+          - os: ${{ inputs.macos_runner || 'macos-15-intel' }}
             python: '3.14'
     runs-on: ${{ matrix.os }}
     steps:
