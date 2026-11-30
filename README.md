@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/gargli-banner.webp" width="480" alt="Gargli lunges toward its name beneath a giant shadow.">
+</p>
+
 # Gargli
 
 **Your little QA gargoyle.** Gargli checks a submitted code snapshot against a checklist using the project's existing test commands. It returns the expected behavior, the observed result and the case that needs attention.

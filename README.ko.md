@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="docs/assets/gargli-banner.webp" width="480" alt="거대한 그림자 아래에서 영문 이름을 향해 달려드는 가글리">
+</p>
+
 # Gargli
 
 **Your little QA gargoyle.** Gargli는 에이전트가 작성한 체크리스트를 프로젝트의 기존 테스트로 검사합니다. 예를 들어 로그인 API가 잘못된 비밀번호에 401을 반환하면서 세션 쿠키를 발급한다면, 어떤 항목에서 기대와 실제가 달랐는지 돌려줍니다.
