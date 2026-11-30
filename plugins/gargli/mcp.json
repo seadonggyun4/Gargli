@@ -1,0 +1,23 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "gargli": {
+      "type": "stdio",
+      "command": "uv",
+      "cwd": "./",
+      "args": [
+        "run",
+        "--no-config",
+        "--no-env-file",
+        "--frozen",
+        "python",
+        "-I",
+        "-B",
+        "scripts/launcher.py",
+        "serve",
+        "--client",
+        "codex"
+      ]
+    }
+  }
+}

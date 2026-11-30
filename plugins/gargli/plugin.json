@@ -1,0 +1,43 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "gargli",
+  "version": "0.3.0",
+  "description": "Verify a local QA checklist with the project's configured test runners.",
+  "author": {
+    "name": "Gargli contributors",
+    "url": "https://github.com/seadonggyun4/Gargli"
+  },
+  "homepage": "https://github.com/seadonggyun4/Gargli",
+  "repository": "https://github.com/seadonggyun4/Gargli",
+  "license": "Apache-2.0",
+  "keywords": [
+    "qa",
+    "testing",
+    "local",
+    "mcp"
+  ],
+  "extensions": {
+    "com.openai": {
+      "requires_local_executor": true,
+      "onboardingSkill": "./skills/gargli-setup/SKILL.md",
+      "interface": {
+        "displayName": "Gargli",
+        "shortDescription": "Verify a project checklist with local tests",
+        "longDescription": "Connect a reviewed local runner configuration to register checklists, submit target snapshots for QA, and inspect results in the current conversation.",
+        "developerName": "Gargli contributors",
+        "category": "Developer Tools",
+        "capabilities": [
+          "Checklist verification",
+          "Local test results"
+        ],
+        "websiteURL": "https://github.com/seadonggyun4/Gargli",
+        "supportURL": "https://github.com/seadonggyun4/Gargli/issues",
+        "composerIcon": "./assets/icon.png",
+        "logo": "./assets/icon.png",
+        "defaultPrompt": [
+          "Set up Gargli for my project's QA checklist."
+        ]
+      }
+    }
+  }
+}

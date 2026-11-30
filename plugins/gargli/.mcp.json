@@ -1,0 +1,22 @@
+{
+  "mcpServers": {
+    "gargli": {
+      "type": "stdio",
+      "command": "uv",
+      "cwd": "./",
+      "args": [
+        "run",
+        "--no-config",
+        "--no-env-file",
+        "--frozen",
+        "python",
+        "-I",
+        "-B",
+        "scripts/launcher.py",
+        "serve",
+        "--client",
+        "codex"
+      ]
+    }
+  }
+}

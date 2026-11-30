@@ -11,6 +11,8 @@ Golem 개발은 잠정 중단했습니다. QA 도구 개발은 Gargli에서 이�
                                   └─ 기준 변경·결과 불확실·반복 상한 → 중단
 ```
 
+MCP 설치는 Styxis에서 시작합니다. Codex·Claude Code에서는 `gargli@styxis-plugin`을 선택하고, Claude Desktop 일반 채팅에서는 같은 안내의 Gargli 확장 파일을 엽니다. [Styxis 설치 안내](https://github.com/seadonggyun4/styxis-plugin#install)
+
 macOS 또는 Linux에서 Python 3.11 이상으로 시작합니다. 저장소 루트에서 다음 두 명령을 실행하면 예제 기준을 등록하고 현재 코드의 해시를 얻습니다.
 
 ```sh

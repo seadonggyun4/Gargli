@@ -6,7 +6,7 @@ Golem 개발은 잠정 중단했다. 이 기획서는 Gargli의 개발과 검증
 
 **구현 상태 (2026-11-30)** — P1/P2의 Python CLI를 로컬에서 구현했다. 지정한 명령 또는 Playwright Test를 실행해 항목별 관측과 판정을 연결한다. SQLite에 실행을 먼저 예약하고 체크리스트·기준·대상의 변경을 구분한다. C 코어와 예전 제품의 빌드·패키징·전용 테스트는 활성 소스에서 제거했다. 새 패키지의 라이선스는 Apache 2.0이다.
 
-P3에서 같은 서비스와 SQLite 이력을 사용하는 stdio MCP 도구 세 개를 구현했다. Codex CLI와 Claude Desktop Chat에서 각각 한 번의 요청으로 실패 확인부터 제품 수정·재검수까지 검증했다. 기존 Golem CLI·Codex·Claude 등록은 사용자 요청으로 제거했다. Gargli 상시 설치와 배포 전환은 P5에 남아 있다. [QA 사용 안내](qa.md) · [MCP 연결과 호출 계약](mcp.md)
+P3에서 같은 서비스와 SQLite 이력을 사용하는 stdio MCP 도구 세 개를 구현했다. Codex CLI와 Claude Desktop Chat에서 각각 한 번의 요청으로 실패 확인부터 제품 수정·재검수까지 검증했다. 기존 Golem CLI·Codex·Claude 등록은 사용자 요청으로 제거했다. P5의 설치 진입점은 Styxis다. Codex·Claude Code에는 `gargli@styxis-plugin`을, Claude Desktop 일반 채팅에는 같은 카탈로그에서 안내하는 MCPB를 제공한다. [QA 사용 안내](qa.md) · [MCP 연결과 호출 계약](mcp.md)
 
 P4에서는 체크리스트에 등록한 화면·상태·뷰포트를 실제 Playwright 관측에 연결한다. 기준 PNG를 지정한 항목에만 화면 비교를 요구한다. Python CLI와 기존 MCP 도구 세 개가 같은 구현을 사용한다. [브라우저 검사와 예제](qa.md#check-a-screen-or-a-visual-reference)
 
@@ -338,7 +338,7 @@ P4의 macOS Chromium 격리 회귀에서는 초기 버튼과 클릭 후 화면�
 
 P0에서는 기존 Golem 설치 파일과 정책 지문을 읽기 전용으로 대조했다. 이 기록은 당시 설치 상태에 대한 정적 점검이다. 기존 Golem의 코드와 이력은 별도 저장소에 보존한다. [Golem 저장소](https://github.com/seadonggyun4/Golem)
 
-P1/P2에서 Python 소스·테스트·라이선스·패키지를 전환했다. P3의 격리 검증에서는 Codex CLI와 Claude Desktop Chat의 실패→수정→재검수 흐름을 확인했다. P5에서는 클라이언트별 상시 설치, 업데이트·복구, 실제 도구 호출을 검증한다.
+P1/P2에서 Python 소스·테스트·라이선스·패키지를 전환했다. P3의 격리 검증에서는 Codex CLI와 Claude Desktop Chat의 실패→수정→재검수 흐름을 확인했다. Styxis 카탈로그는 제품 소스 커밋과 Desktop MCPB의 SHA-256을 고정한다. 상시 프로필의 업데이트·복구 및 실제 대화에서의 호출은 클라이언트별 검증 항목이다.
 
 ## 16. 구현 착수 전에 고정할 선택
 

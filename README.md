@@ -11,6 +11,8 @@ Agent registers checklist → Gargli runs named cases on the submitted snapshot
                                   └─ drift, uncertainty or budget reached → stop
 ```
 
+Install the MCP plugin through Styxis. Codex and Claude Code use `gargli@styxis-plugin`. For Claude Desktop Chat, choose the Gargli extension in the same guide. [Styxis installation guide](https://github.com/seadonggyun4/styxis-plugin#install)
+
 Try the local CLI on macOS or Linux with Python 3.11 or later, from the checkout:
 
 ```sh

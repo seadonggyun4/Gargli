@@ -2,35 +2,15 @@
 
 Gargli exposes the CLI's local QA service over stdio. Give the client a project selected by the operator, then ask the agent once to check the product, repair observed failures and report its verified result. The active agent owns the edit. Closing a conversation ends its automatic repair loop. The run history remains available.
 
-## Start a project-scoped connection
+## Install and select a project
 
-Install the Gargli wheel in a virtual environment. Use the absolute path of its `bin/gargli-mcp` and an existing `gargli.json`. The server takes its commands, working directory, scope and time limits from this config. It stores history in `.gargli/history.db` next to the config, using the CLI's default. Discovery does not start a checker or create a database.
+Use the Styxis marketplace for Codex and Claude Code. Install `gargli@styxis-plugin` and use its `gargli-setup` instructions to select the absolute path of the operator's `gargli.json` for that client. The plugin uses uv and Python 3.11 or newer. Its first start needs access to the pinned Gargli source. [Styxis installation guide](https://github.com/seadonggyun4/styxis-plugin#install)
 
-For Codex CLI, supply the connection for this invocation. Substitute your own paths.
+For Claude Desktop Chat on macOS, open the Gargli MCPB linked in the same guide. In the extension settings, choose the operator's `gargli.json`. The bundle includes the Gargli server and runs it with Python 3.11 or newer. For a repair loop, give the conversation a separate editor for the chosen product.
 
-```sh
-codex -C '/path/to/editable-product' \
-  -c 'mcp_servers.gargli.command="/path/to/venv/bin/gargli-mcp"' \
-  -c 'mcp_servers.gargli.args=["--config","/path/to/operator/gargli.json"]'
-```
-
-For Claude Code, put the following connection in a temporary client config. Start the conversation in the editable project with `claude --strict-mcp-config --mcp-config /path/to/client.json`.
-
-```json
-{
-  "mcpServers": {
-    "gargli": {
-      "type": "stdio",
-      "command": "/path/to/venv/bin/gargli-mcp",
-      "args": ["--config", "/path/to/operator/gargli.json"]
-    }
-  }
-}
-```
+The selected config identifies the commands, working directory, scope and time limits for QA. The server stores history in `.gargli/history.db` next to the config. Discovery alone leaves the history untouched.
 
 Keep the operator config, checker, baseline and QA history outside the agent's editable product scope. Give the agent its ordinary project editing tools. Choose a trusted checker and an execution environment appropriate for any submitted product code it loads. A workspace sandbox in the client does not by itself sandbox a checker launched by a separate MCP server. Set the client call timeout to cover the project's configured checks. For authentication and tool permissions, use the client's own controls.
-
-Claude Desktop Chat needs both a local Gargli connection and an editor for the selected product. In the pilot, two local extensions supplied these separately. The editor could read and replace one shipping configuration file. Its write required the digest returned by the read. When Desktop asks to use a tool, you can approve that call and let the same conversation continue.
 
 ## The three tools
 
@@ -62,6 +42,6 @@ For the login example, a single request can be “Check the two login cases with
 | Claude Desktop Chat | One request, five Gargli calls and two editor calls (read and replace). Claude corrected the free-shipping boundary and verified all three cases under the original contract. Desktop asked for seven one-time tool approvals. No follow-up user message was needed. |
 | Claude Code CLI | Connected and listed all three Gargli tools. The model-driven repair loop remains unverified on this client. |
 
-P5 covers permanent client installation, updates and rollback.
+These results were obtained with the P3 pilot connections. P5 tracks installation through Styxis, client updates and rollback separately.
 
 The CLI and MCP share result semantics and storage. [QA configuration and limits](qa.md)
