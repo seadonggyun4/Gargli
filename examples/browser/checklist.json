@@ -1,0 +1,22 @@
+{
+  "request": "Check the idle control, the accessible signal after clicking it and its approved online appearance.",
+  "include": ["signal preview"],
+  "exclude": ["network services"],
+  "items": [
+    {
+      "id": "IDLE", "basis": "preview interaction", "expectation": "Only the action button is visible initially.",
+      "checker": "idle", "case": "idle control", "evidence_requirements": ["case_result"],
+      "browser": {"target": "product/indicator.html", "screen": "signal-preview", "state": "idle", "viewport": {"width": 160, "height": 120}}
+    },
+    {
+      "id": "ONLINE", "basis": "preview interaction", "expectation": "Clicking the button displays a visible signal named Online.",
+      "checker": "online", "case": "online accessible signal", "evidence_requirements": ["case_result"],
+      "browser": {"target": "product/indicator.html", "screen": "signal-preview", "state": "online", "viewport": {"width": 160, "height": 120}}
+    },
+    {
+      "id": "COLOR", "basis": "approved signal reference", "expectation": "The online signal fills the viewport with the approved green.",
+      "checker": "appearance", "case": "online appearance", "evidence_requirements": ["case_result", "screenshot"],
+      "browser": {"target": "product/indicator.html", "screen": "signal-preview", "state": "online", "viewport": {"width": 160, "height": 120}, "reference": "checks/online.png"}
+    }
+  ]
+}

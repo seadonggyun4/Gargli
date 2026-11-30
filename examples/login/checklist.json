@@ -1,0 +1,9 @@
+{
+  "request": "Check login responses and session creation.",
+  "include": ["API"],
+  "exclude": ["UI"],
+  "items": [
+    {"id": "AUTH-01", "expectation": "Valid credentials create a session", "basis": "login specification", "checker": "login", "case": "valid", "evidence_requirements": ["case_result"]},
+    {"id": "AUTH-02", "expectation": "Invalid credentials return 401 without creating a session", "basis": "login specification", "checker": "login", "case": "invalid", "evidence_requirements": ["case_result"]}
+  ]
+}

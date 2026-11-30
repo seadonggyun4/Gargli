@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en" data-screen="signal-preview" data-state="idle">
+<meta charset="utf-8">
+<title>Signal preview</title>
+<style>
+  body { margin: 0; }
+  #signal { position: fixed; inset: 0; background: #00775c; }
+</style>
+<button type="button">Show online signal</button>
+<div id="signal" role="img" aria-label="Online" hidden></div>
+<script>
+  const button = document.querySelector("button");
+  button.addEventListener("click", () => {
+    document.documentElement.dataset.state = "online";
+    button.hidden = true;
+    document.querySelector("#signal").hidden = false;
+  });
+</script>
+</html>

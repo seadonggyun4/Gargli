@@ -1,0 +1,11 @@
+global-exclude *
+include pyproject.toml setup.cfg MANIFEST.in LICENSE NOTICE README.md README.ko.md
+include docs/qa.md docs/mcp.md
+include gargli/*.py
+include examples/login/gargli.json examples/login/checklist.json
+include examples/login/checks/login_test.py examples/login/product/login.py
+include examples/browser/gargli.json examples/browser/checklist.json examples/browser/playwright.config.cjs
+include examples/browser/package.json examples/browser/package-lock.json
+include examples/browser/product/indicator.html examples/browser/checks/indicator.spec.cjs
+include examples/browser/checks/reference.html examples/browser/checks/render-reference.cjs
+include tests/test_gargli_*.py tests/package_smoke.py

@@ -1,0 +1,241 @@
+"""Validate the operator configuration and fingerprint the declared inputs."""
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import stat
+
+
+def _unique(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON field: {key}")
+        obj[key] = value
+    return obj
+
+
+def load(path):
+    with Path(path).open("rb") as src:
+        data = src.read(1024 * 1024 + 1)
+    if len(data) > 1024 * 1024:
+        raise ValueError("JSON exceeds 1 MiB")
+    return json.loads(data, object_pairs_hook=_unique, parse_constant=invalid_constant)
+
+
+def invalid_constant(value):
+    raise ValueError(f"invalid JSON number: {value}")
+
+
+def digest(value):
+    return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True,
+                                     separators=(",", ":"), allow_nan=False).encode()).hexdigest()
+
+
+def fields(value, required, optional=()):
+    if not isinstance(value, dict) or not set(required) <= value.keys() <= set(required) | set(optional):
+        raise ValueError(f"expected fields {sorted(required)}, optional {sorted(optional)}")
+
+
+def word(value):
+    if not isinstance(value, str) or not value.strip() or len(value) > 4096 or '\0' in value:
+        raise ValueError("expected non-empty bounded text")
+    return value
+
+
+def strings(value, empty=False):
+    if not isinstance(value, list) or (not value and not empty) or len(value) > 256:
+        raise ValueError("expected a bounded list of strings")
+    for item in value:
+        word(item)
+    if len(value) != len(set(value)):
+        raise ValueError("duplicate list entry")
+    return value
+
+
+def inventory(root, paths, *, selected_files=None):
+    """Hash the inventory and retain selected file hashes from the same reads."""
+    entries = {}
+    total = 0
+
+    def visit(path):
+        nonlocal total
+        key = path.relative_to(root).as_posix()
+        if path.name in {".git", ".golem", ".gargli"}:
+            raise ValueError(f"protected directory inside inventory: {key}")
+        mode = path.lstat().st_mode
+        if key in entries:
+            return
+        if len(entries) >= 20000:
+            raise ValueError("inventory exceeds 20000 entries")
+        if stat.S_ISDIR(mode):
+            entries[key] = ["directory"]
+            for child in sorted(path.iterdir()):
+                visit(child)
+        elif stat.S_ISREG(mode):
+            h = hashlib.sha256()
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as src:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise ValueError(f"invalid file: {key}")
+                for chunk in iter(lambda: src.read(131072), b""):
+                    total += len(chunk)
+                    if total > 256 * 1024**2:
+                        raise ValueError("inventory exceeds 256 MiB")
+                    h.update(chunk)
+            signature = h.hexdigest()
+            entries[key] = ["file", stat.S_IMODE(st.st_mode), signature]
+            if selected_files is not None and key in selected_files:
+                selected_files[key] = signature
+        else:
+            raise ValueError(f"links and special files are unsupported: {key}")
+
+    for name in strings(paths):
+        relative = Path(name)
+        if relative.is_absolute() or not relative.parts or any(
+                p in {"..", ".git", ".golem", ".gargli"} for p in relative.parts):
+            raise ValueError(f"expected an explicit relative inventory path: {name}")
+        path = root
+        for part in relative.parts:
+            path /= part
+            if path.is_symlink():
+                raise ValueError(f"symlink inventory path: {name}")
+        visit(path)
+    return digest(entries)
+
+
+def settings(path):
+    from .adapters import validate_checker
+
+    config = load(path)
+    fields(config, ("task", "root", "target", "baseline", "environment", "checkers"))
+    root = (Path(path).absolute().parent / word(config["root"])).resolve()
+    for key in ("task", "environment"):
+        word(config[key])
+    for key in ("target", "baseline"):
+        strings(config[key])
+    if not isinstance(config["checkers"], dict) or len(config["checkers"]) > 32:
+        raise ValueError("expected up to 32 configured checkers")
+    specs = {}
+    for key, spec in config["checkers"].items():
+        word(key)
+        fields(spec, ("format", "argv", "version", "target_mode"), ("timeout_seconds",))
+        word(spec["version"])
+        if spec["target_mode"] not in ("local-process", "external-service"):
+            raise ValueError("unknown target_mode")
+        validate_checker(spec)
+        specs[key] = spec.copy()
+    return config, root, specs
+
+
+def check_file_arguments(argv, root, baselines):
+    """Directly named project files must be registered as checker inputs."""
+    for arg in argv[1:]:
+        value = arg.partition("=")[2] if arg.startswith("--") and "=" in arg else arg
+        candidate = root / value
+        try:
+            mode = candidate.stat().st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError as exc:
+            if exc.errno == errno.ENAMETOOLONG:
+                continue  # Not an existing file argument on this system.
+            raise
+        if stat.S_ISREG(mode) and candidate.is_relative_to(root):
+            file = candidate.resolve()
+            if file != candidate.absolute() or not any(file.is_relative_to(b) for b in baselines):
+                raise ValueError(f"checker file missing from baseline or linked: {arg}")
+
+
+def programs(specs, root):
+    identities = {}
+    for key, spec in specs.items():
+        command = spec["argv"][0]
+        if "/" in command:
+            binary = root / command
+        else:
+            found = shutil.which(command)
+            if not found:
+                identities[key] = None
+                continue
+            binary = Path(found)
+        if not binary.is_file() or not os.access(binary, os.X_OK):
+            identities[key] = None
+            continue
+        # A venv interpreter and its base Python often share bytes and inode.
+        # Keep the command's invocation path as well as the resolved fingerprint.
+        invocation = binary.absolute()
+        real = invocation.resolve(strict=True)
+        with real.open("rb") as stream:
+            signature = hashlib.file_digest(stream, "sha256").hexdigest()
+        identities[key] = [str(invocation), str(real), signature]
+    return identities
+
+
+MAX_VIEWPORT = 4096
+
+
+def browser_descriptor(value):
+    fields(value, ("screen", "state", "viewport", "target"), ("reference",))
+    for key in ("screen", "state"):
+        word(value[key])
+    viewport = value["viewport"]
+    fields(viewport, ("width", "height"))
+    if any(type(n) is not int or not 1 <= n <= MAX_VIEWPORT for n in viewport.values()):
+        raise ValueError(f"viewport dimensions must be integers between 1 and {MAX_VIEWPORT}")
+    for key in ("target", "reference"):
+        if key not in value:
+            continue
+        path = Path(word(value[key]))
+        if (path.is_absolute() or not path.parts or path.as_posix() != value[key]
+                or any(p in {"..", ".git", ".golem", ".gargli"} for p in path.parts)):
+            raise ValueError(f"browser {key} needs a canonical relative project path")
+        if key == "reference" and path.suffix.lower() != ".png":
+            raise ValueError("visual reference must be a PNG")
+
+
+def browser_scope(items, target, baseline):
+    """Bind each model-selected file to its operator-designated inventory."""
+    for item in items:
+        if "browser" not in item:
+            continue
+        view = item["browser"]
+        for key, allowed, other in (("target", target, baseline), ("reference", baseline, target)):
+            if key not in view:
+                continue
+            file = Path(view[key])
+            if (not any(file.is_relative_to(root) for root in allowed)
+                    or any(file.is_relative_to(root) or Path(root).is_relative_to(file) for root in other)):
+                raise ValueError(f"browser {key} must belong exclusively to its declared inventory")
+
+
+def checklist(value):
+    fields(value, ("request", "include", "exclude", "items"))
+    word(value["request"])
+    strings(value["include"])
+    strings(value["exclude"], empty=True)
+    if set(value["include"]) & set(value["exclude"]):
+        raise ValueError("overlapping scope")
+    items = value["items"]
+    if not isinstance(items, list) or len(items) > 256:
+        raise ValueError("expected up to 256 checklist items")
+    ids = set()
+    views = {}
+    for item in items:
+        fields(item, ("id", "expectation", "basis", "checker", "case", "evidence_requirements"), ("browser",))
+        for name in ("id", "expectation", "basis", "checker", "case"):
+            word(item[name])
+        strings(item["evidence_requirements"])
+        if item["id"] in ids:
+            raise ValueError(f"duplicate item ID: {item['id']}")
+        ids.add(item["id"])
+        if "browser" in item:
+            browser_descriptor(item["browser"])
+        case = item["checker"], item["case"]
+        view = item.get("browser")
+        if views.setdefault(case, view) != view:
+            raise ValueError("one checker case cannot represent different browser observations")
+    return value

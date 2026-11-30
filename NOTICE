@@ -1,0 +1,6 @@
+Gargli
+Copyright 2026 Donggyun Seo
+
+Gargli uses the Apache License, Version 2.0. The Python package contains
+no bundled third-party runner. Playwright and project test programs are
+installed separately and retain their own licenses and notices.

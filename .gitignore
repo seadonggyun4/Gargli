@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+dist/
+build/
+.gargli-build/
+.gargli/
+node_modules/
+CMakeUserPresets.json
+*.egg-info/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Local Golem runtime state
+.golem/
+.hatchling/
+
+# Credentials and machine-local configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Local development planning docs
+project-docs/
+
+# Local scratch
+tmp/
+
+# OS/editor
+.DS_Store
+.idea/
+.vscode/

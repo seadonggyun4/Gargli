@@ -1,0 +1,16 @@
+{
+  "task": "login-api",
+  "root": ".",
+  "target": ["product"],
+  "baseline": ["checks"],
+  "environment": "local-wsgi",
+  "checkers": {
+    "login": {
+      "format": "cases-json",
+      "version": "1",
+      "target_mode": "local-process",
+      "argv": ["python3", "-I", "-B", "checks/login_test.py"],
+      "timeout_seconds": 10
+    }
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "root": ".",
+  "task": "signal-preview",
+  "target": ["product"],
+  "baseline": ["package.json", "package-lock.json", "playwright.config.cjs", "checks"],
+  "environment": "local-chromium-160x120-dpr1",
+  "checkers": {
+    "idle": {
+      "format": "playwright-browser",
+      "argv": ["./node_modules/.bin/playwright", "test", "--config=playwright.config.cjs", "--grep", "idle control$"],
+      "version": "signal-1",
+      "target_mode": "local-process"
+    },
+    "online": {
+      "format": "playwright-browser",
+      "argv": ["./node_modules/.bin/playwright", "test", "--config=playwright.config.cjs", "--grep", "online accessible signal$"],
+      "version": "signal-1",
+      "target_mode": "local-process"
+    },
+    "appearance": {
+      "format": "playwright-browser",
+      "argv": ["./node_modules/.bin/playwright", "test", "--config=playwright.config.cjs", "--grep", "online appearance$"],
+      "version": "signal-1",
+      "target_mode": "local-process"
+    }
+  }
+}
