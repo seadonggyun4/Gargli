@@ -122,6 +122,8 @@ def describe(run, compared):
         if item in regressed:
             detail["regressed_since_comparison"] = True
         focus.append(detail)
+    if progress.get("targeted_continuation") and "continuation_basis" in progress:
+        guidance["continuation_basis"] = progress["continuation_basis"]
     guidance.update(focus_items=focus, restore_items=[r["id"] for r in ordered if r["id"] in lost],
                     targeted_continuation=bool(progress.get("targeted_continuation")),
                     instruction=("Use the observed location and comparison when available. Make a local product "

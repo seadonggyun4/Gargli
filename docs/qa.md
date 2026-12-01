@@ -148,7 +148,7 @@ gargli --config /path/to/gargli.json recover-best --candidate coverage RUN_ID /p
 
 Recovery checks the snapshot digest before and after copying, includes declared target files and their ordinary permission bits, and never overwrites the live target. It does not reconstruct dependencies outside the target inventory. An incomplete copy is reported at the requested destination. A checkpoint failure during submission stops the loop and preserves the checker observations. The coverage command requires a saved candidate for the selected run. Snapshots shared by both checkpoints use the same stored files. Each distinct retained target can use up to the 256 MiB inventory limit. A submission that returns to a previously inspected failing snapshot stops with `PREVIOUS_SNAPSHOT`. The response includes the original receipt and the latest run ID for recovery.
 
-Reopening an existing checklist preserves its digest and reviewed policy. Older contracts use their original repeat-stop behavior or version 1 progress policy. An operator can adopt the new policy with `revise`, naming the prior digest and a reason. Already consumed attempts and lineage caps carry forward. [Design rationale and sources (Korean)](progress-aware-repair.ko.md)
+Reopening an existing checklist preserves its digest and reviewed policy. Older contracts retain their recorded policy. Use `revise` for reviewed changes to the criteria. To continue a stopped version 2 repair with its measured history, use the [reviewed resume procedure](#resume-a-measured-mixed-repair). Already consumed attempts and lineage caps carry forward. [Design rationale and sources (Korean)](progress-aware-repair.ko.md)
 
 CLI exit codes are 0 for a successful operation or current pass, 1 for a non-passing decision or snapshot issue, and 2 for invalid input or a rejected operation. All decisions apply only to the registered scope and observed inputs.
 
@@ -171,3 +171,20 @@ gargli --config /path/to/gargli.json set-time-budget \
 Use the contract and numbers returned by the inspection. The write compares them in the same database transaction as the amendment. A stale value requires a fresh inspection. Repeating the exact change ID and inputs returns the original receipt. A conflicting reuse is rejected. The local audit records the reason, prior usage and limit, new limit and revision. Each task retains its own usage across checklist revisions. An amendment does not submit a run or change the separate call and submission limits.
 
 Reading earlier histories uses the existing schema. The first successful amendment upgrades that database transactionally. Point all clients that share it to a compatible runtime before amending it. Preserve the database and its checkpoints together.
+
+## Resume a measured mixed repair
+
+New checklists use repair policy version 3. The strict best still has to protect passing cases and improve an observed result without a material regression. A candidate can earn another repair when an older regression remains, all protected passes survive, and it demonstrates a new, material gain against both the previous submission and the retained progress for that coverage. A fresh regression, a return to prior measurements or missing evidence earns no credit. The registered metric deltas and acceptance thresholds are unchanged. Every admitted run still consumes one attempt and its checker reservations.
+
+An operator can review a version 2 task whose last finished run stopped at `NO_PROGRESS`. Use the exact contract, run and target digest from that receipt. Preview reads the existing history and replays its observed results under version 3. It issues a successor digest only for an eligible continuation with remaining resources.
+
+```sh
+gargli --config "$CONFIG" resume-progress --contract "$OLD" --run-id "$RUN" \
+  --snapshot "$SNAPSHOT" --reason "Review measured progress on the retained target"
+```
+
+To proceed, repeat the arguments and append `--apply "$SUCCESSOR"`, using the exact `contract` from the preview. This records the reviewed policy and ancestry. Prior run receipts retain their original verdicts, stops and contract IDs. Existing attempts, reservations, request IDs and recoverable checkpoints carry forward.
+
+For an isolated copy, copy the target, operator configuration, consistent SQLite history and corresponding checkpoint store together. Use the copy's configuration for `--config`, and supply `--source-config /original/operator/gargli.json` on both calls. The configuration and registered inputs must match the original, except for the reviewed root and byte-identical checker entrypoints in the same relative layout. Preserve the checker's own dependencies, working environment and execution restrictions, including any separately pinned checker runtime. Configure the MCP and Stop hook to use the reviewed Core runtime and copied project. Update the hook's contract pin to the returned successor.
+
+Before the first repair, `gargli_status({})` returns `repair_resume` and guidance for the measured starting snapshot. The agent edits that target before submitting. Under the successor contract a previously measured source snapshot cannot consume another attempt. An amendment does not certify the starting target or grant a new budget.

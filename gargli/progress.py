@@ -1,8 +1,9 @@
 """Compare two submissions of one frozen checklist without changing its acceptance criteria."""
 from decimal import Decimal
+from fractions import Fraction
 
 
-def repair_policy(raw=None, *, version=2):
+def repair_policy(raw=None, *, version=3):
     """Return the versioned policy stored in a new contract. Budgets include the first run separately."""
     options = {} if raw is None else raw
     if not isinstance(options, dict) or set(options) - {"max_revisions", "patience"}:
@@ -13,7 +14,7 @@ def repair_policy(raw=None, *, version=2):
         raise ValueError("repair.max_revisions must be an integer from 0 to 64")
     if type(patience) is not int or not 1 <= patience <= 16:
         raise ValueError("repair.patience must be an integer from 1 to 16")
-    if type(version) is not int or version not in (1, 2):
+    if type(version) is not int or version not in (1, 2, 3):
         raise ValueError("unsupported repair policy version")
     return {"version": version, "max_revisions": revisions, "patience": patience}
 
@@ -56,7 +57,19 @@ def _blocking_reason(result, expected_ids, uncertain):
     return None
 
 
-def _compare_items(best, current):
+def _metric_step(previous, latest, number):
+    if (not latest or latest["direction"] != previous["direction"]
+            or latest["min_delta"] != previous["min_delta"]):
+        return None
+    # Read the registered decimal values, including e.g. 0.3 - 0.2 == 0.1.
+    delta = number(str(latest["value"])) - number(str(previous["value"]))
+    if previous["direction"] == "minimize":
+        delta = -delta
+    threshold = number(str(previous["min_delta"]))
+    return int(delta >= threshold) - int(delta <= -threshold)
+
+
+def _compare_items(best, current, number=Decimal):
     """A new incumbent must dominate the old one on observed cases and comparable metrics."""
     gains, losses = set(), set()
     metrics_comparable = True
@@ -72,20 +85,13 @@ def _compare_items(best, current):
             losses.add(key)
         for name, previous in old.get("progress_metrics", {}).items():
             latest = new.get("progress_metrics", {}).get(name)
-            if (not latest or latest["direction"] != previous["direction"]
-                    or latest["min_delta"] != previous["min_delta"]):
+            step = _metric_step(previous, latest, number)
+            if step is None:
                 losses.add(key)
                 metrics_comparable = False
-                continue
-            # Compare decimal input magnitudes at the declared boundary, avoiding
-            # representation artifacts such as 0.3 - 0.2 falling just below 0.1.
-            delta = Decimal(str(latest["value"])) - Decimal(str(previous["value"]))
-            if previous["direction"] == "minimize":
-                delta = -delta
-            threshold = Decimal(str(previous["min_delta"]))
-            if delta >= threshold:
+            elif step > 0:
                 gains.add(key)
-            elif delta <= -threshold:
+            elif step < 0:
                 losses.add(key)
     return sorted(gains), sorted(losses), metrics_comparable
 
@@ -123,6 +129,93 @@ def _coverage_candidate(candidate, current, previous, best, state, comparable):
             "attempt": candidate["attempt"], "passed_items": sorted(passed)}, state == "mixed"
 
 
+def _failure_metrics(rows):
+    return {key: row["progress_metrics"] for key, row in rows.items()
+            if row["status"] == "FAIL" and row.get("progress_metrics")}
+
+
+def _metric_changes(reference, current):
+    """Keep metric identities: improvement on one axis cannot offset damage on another."""
+    gains, losses = set(), set()
+    for key, metrics in reference.items():
+        if current[key]["status"] == "PASS":
+            continue
+        observed = current[key].get("progress_metrics", {})
+        for name, old in metrics.items():
+            movement = _metric_step(old, observed.get(name), Fraction)
+            if movement is None:
+                return None
+            if movement > 0:
+                gains.add((key, name))
+            elif movement < 0:
+                losses.add((key, name))
+    return gains, losses
+
+
+def _advance_frontier(candidate, current, retained):
+    # Within this passing set a sub-threshold drift cannot ratchet the reference
+    # backwards. Each component keeps its best observed measurement.
+    metrics = {}
+    for key, values in _failure_metrics(current).items():
+        metrics[key] = dict(values)
+        for name, old in retained.get(key, {}).items():
+            new = values[name]
+            better = min if old["direction"] == "minimize" else max
+            metrics[key][name] = better((old, new), key=lambda measure: measure["value"])
+    return {"run_id": candidate["run_id"], "snapshot": candidate["input_digest"],
+            "attempt": candidate["attempt"], "metrics": metrics}
+
+
+def _continuation_basis(current, prior, best, saved_passes, retained):
+    previous = {r["id"]: r for r in prior}
+    passed = _passed(current.values())
+    previous_passes = _passed(previous.values())
+    if not passed >= (saved_passes | previous_passes | _passed(best)):
+        return None
+    step = _metric_changes(_failure_metrics(previous), current)
+    frontier = _metric_changes(retained, current)
+    if step is None or frontier is None:
+        return None
+    step_gains, step_losses = step
+    frontier_gains, frontier_losses = frontier
+    if step_losses:
+        return None
+    if passed > saved_passes and passed > previous_passes:
+        # A new case can be verified while carrying an older failing metric (the
+        # strict best stays intact). This change must not introduce a new loss.
+        before = _metric_changes(retained, previous)
+        if before is not None and frontier_losses <= before[1]:
+            return "coverage_gain"
+    if not frontier_losses and step_gains & frontier_gains:
+        return "metric_gain"
+    return None
+
+
+def _measured_continuation(candidate, current, previous, best, state, comparable):
+    prior = previous["result"] if previous else None
+    progress = prior["progress"] if prior else {}
+    saved = progress.get("coverage_candidate")
+    frontier = progress.get("metric_frontier")
+    passed = _passed(current.values())
+    saved_passes = set(saved["passed_items"]) if saved else set()
+    retained = frontier["metrics"] if frontier else {}
+    basis = None
+    if state in ("baseline", "complete") and _fully_observed(current.values()):
+        basis = state
+    elif (state in ("improved", "mixed") and comparable and _fully_observed(current.values())
+          and _fully_observed(prior["items"]) and _fully_observed(best["result"]["items"])
+          and candidate["input_digest"] not in {previous["input_digest"], best["input_digest"],
+                                                 frontier["snapshot"] if frontier else None}):
+        basis = _continuation_basis(current, prior["items"], best["result"]["items"], saved_passes, retained)
+    if basis:
+        if state != "mixed" or passed > saved_passes:
+            saved = {"run_id": candidate["run_id"], "snapshot": candidate["input_digest"],
+                     "attempt": candidate["attempt"], "passed_items": sorted(passed)}
+        frontier = _advance_frontier(candidate, current, {} if passed > saved_passes else retained)
+    return {"coverage_candidate": saved, "metric_frontier": frontier, "continuation_basis": basis,
+            "targeted_continuation": state == "mixed" and basis is not None}
+
+
 def assess(policy, expected_ids, candidate, result, *, previous, best, uncertain):
     """Return the progress entry and optional stop. Inputs are from the same write transaction."""
     streak = previous["result"]["progress"]["stagnant_attempts"] if previous else 0
@@ -134,7 +227,10 @@ def assess(policy, expected_ids, candidate, result, *, previous, best, uncertain
     if reason is None:
         current = {i["id"]: i for i in result["items"]}
         if best is not None:
-            improved, regressed, comparable = _compare_items(best["result"]["items"], current)
+            # V1/V2 replay their original Decimal precision. V3 compares even
+            # widely separated finite exponents without rounding a near miss up.
+            number = Fraction if policy["version"] == 3 else Decimal
+            improved, regressed, comparable = _compare_items(best["result"]["items"], current, number)
         if result["verdict"] == "PASSED":
             state = "complete"
         elif best is None:
@@ -149,9 +245,18 @@ def assess(policy, expected_ids, candidate, result, *, previous, best, uncertain
         saved, gained = _coverage_candidate(candidate, current, previous, best, state, comparable)
         extra_attempt = gained and streak + 1 >= policy["patience"]
         coverage_fields = {"coverage_candidate": saved, "targeted_continuation": extra_attempt}
+    promote = state in {"complete", "baseline", "improved"}
+    credited_mixed = False
+    if policy["version"] == 3:
+        coverage_fields = _measured_continuation(candidate, current, previous, best, state, comparable)
+        credited_mixed = coverage_fields["targeted_continuation"]
+        if state == "improved":
+            promote = coverage_fields["continuation_basis"] is not None
     if reason is None:
-        if state in {"complete", "baseline", "improved"}:
+        if promote:
             best = candidate
+            streak = 0
+        elif credited_mixed:
             streak = 0
         else:
             streak += 1

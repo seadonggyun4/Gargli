@@ -1,6 +1,7 @@
 """The CLI uses this service for registration, inspection and read-only status."""
 from collections import defaultdict
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 
 from . import checkpoints, guidance, inputs, progress
@@ -128,6 +129,53 @@ class Service:
         return {"task": self.task, "contract": signature, "unsupported_checkers": unknown,
                 "items": len(contract["items"])}
 
+    def _verify_resume_copy(self, source_path, frozen, current):
+        """Allow the same configuration in a copied tree, including mirrored checker entrypoints."""
+        old, root, _ = inputs.settings(source_path)
+        prior = frozen["criteria"]
+        if inputs.digest(old) != prior["config"] or str(root) != prior["root"]:
+            raise HistoryError("PROGRESS_SOURCE_CONFIG_CHANGED")
+        # Reconstruct the original config from the selected one, permitting only
+        # argv[0] relocations with the same relative layout and executable bytes.
+        checked = dict(self.config, checkers={})
+        if old["checkers"].keys() != self.specs.keys():
+            raise HistoryError("PROGRESS_CRITERIA_CHANGED")
+        for key, spec in self.specs.items():
+            original = old["checkers"][key]["argv"][0]
+            selected = spec["argv"][0]
+            before, after = prior["programs"][key], current["programs"][key]
+            if original != selected or before != after:
+                if not before or not after or before[2] != after[2]:
+                    raise HistoryError("PROGRESS_CRITERIA_CHANGED")
+                # An interpreter symlink can select a different virtual environment.
+                # Only regular, explicitly mirrored programs may change identity.
+                expected = os.path.normpath(self.path.parent / os.path.relpath(before[0], source_path.parent))
+                if (before[0] != before[1] or after[0] != after[1] or after[0] != expected
+                        or (original != selected and (original != before[0] or selected != after[0]))):
+                    raise HistoryError("PROGRESS_CRITERIA_CHANGED")
+            checked["checkers"][key] = {**spec, "argv": [original, *spec["argv"][1:]]}
+        if inputs.digest(checked) != prior["config"]:
+            raise HistoryError("PROGRESS_CRITERIA_CHANGED")
+
+    def resume_progress(self, contract, run_id, snapshot, reason, *, source_config=None, approved=None):
+        frozen = self.history.contract_at(self.task, contract)
+        current = self._criteria()
+        if source_config is not None:
+            self._verify_resume_copy(Path(source_config).resolve(strict=True), frozen, current)
+        elif current != frozen["criteria"]:
+            raise HistoryError("PROGRESS_CRITERIA_CHANGED")
+        if (inputs.digest(inputs.load(self.path)) != current["config"] or
+                inputs.inventory(self.root, self.config["target"]) != snapshot):
+            raise HistoryError("PROGRESS_RESUME_INPUT_CHANGED")
+        args = dict(contract=contract, run_id=run_id, snapshot=snapshot,
+                    reason=reason, successor_criteria=current)
+        reviewed = self.history.resume_progress(self.task, **args)
+        if approved is None:
+            return reviewed
+        if approved != reviewed["contract"]:
+            raise HistoryError("PROGRESS_RESUME_DIGEST_MISMATCH")
+        return self.history.resume_progress(self.task, **args, apply=True)
+
     def _current(self, frozen, *, selected_files=None, checker_digests=None):
         try:
             if (inputs.digest(inputs.load(self.path)) != frozen["criteria"]["config"]
@@ -147,8 +195,24 @@ class Service:
         budget = self._time_budget(signature, frozen, issue, include_changes=include_budget_history)
         stop = self.history.lineage_stop(self.task, next_seconds=budget["required_seconds"],
                                         next_calls=budget["required_calls"])
-        return {"contract": signature, "snapshot": target, "issue": issue, "lineage_stop_reason": stop,
-                "time_budget": budget}
+        reply = {"contract": signature, "snapshot": target, "issue": issue, "lineage_stop_reason": stop,
+                 "time_budget": budget}
+        if frozen.get("repair_policy", {}).get("version") == 3 and not include_budget_history:
+            resume = self.history.resume_context(self.task, signature)
+            if resume:
+                unchanged = target == resume["snapshot"]
+                action = "stop" if stop or issue or budget["shortfall_seconds"] else ("revise" if unchanged else "submit")
+                reply["repair_resume"] = {"previous_contract": resume["previous_contract"],
+                                          "run_id": resume["run_id"], "snapshot": resume["snapshot"],
+                                          "next_action": action, "remaining_revisions": resume["remaining_revisions"]}
+                if action == "revise":
+                    source = self.history.status(resume["run_id"])
+                    replay = resume["progress"]
+                    comparison = self.history.status(replay["compared_to_run_id"]) if replay["compared_to_run_id"] else None
+                    advice = dict(source, result={**source["result"], "progress": replay},
+                                  stop_reason=None, current_verdict="CHANGES_REQUIRED", next_action=action)
+                    reply["repair_guidance"] = guidance.describe(advice, comparison)
+        return reply
 
     def _plan(self, frozen):
         cases = defaultdict(dict)

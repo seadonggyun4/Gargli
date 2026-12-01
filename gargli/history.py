@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 from uuid import uuid4
 
-from . import progress
+from . import inputs, progress
 
 
 class HistoryError(ValueError):
@@ -176,7 +176,7 @@ class History:
             return None
         frozen = contract['repair_policy']
         if (not isinstance(frozen, dict) or type(frozen.get('version')) is not int
-                or frozen['version'] not in (1, 2)):
+                or frozen['version'] not in (1, 2, 3)):
             raise HistoryError('UNSUPPORTED_REPAIR_POLICY')
         try:
             normalized = progress.repair_policy({k: v for k, v in frozen.items() if k != 'version'},
@@ -238,6 +238,15 @@ class History:
             else:
                 if head[0] != previous or not isinstance(reason, str) or not reason.strip():
                     raise HistoryError('CONTRACT_CHANGE_REVIEW_REQUIRED')
+                old = self._contract_at(db, lineage, previous)
+                old_policy = self._policy(old)
+                if old_policy and policy and old_policy['version'] != policy['version']:
+                    if policy['version'] < old_policy['version']:
+                        raise HistoryError('REPAIR_POLICY_DOWNGRADE')
+                    if (old_policy['version'] == 2 and policy['version'] == 3
+                            and old.get('criteria') == contract_dict.get('criteria')
+                            and old.get('checklist') == contract_dict.get('checklist')):
+                        raise HistoryError('PROGRESS_REVIEW_REQUIRED')
                 db.execute('UPDATE lineages SET head=? WHERE id=?', (contract_digest, lineage))
                 if cap is not None:
                     # The original ceiling holds even if no attempt has yet run.
@@ -256,6 +265,143 @@ class History:
             if row is None:
                 raise HistoryError('UNKNOWN_CONTRACT')
             return row[0], json.loads(row[1])
+
+    @staticmethod
+    def _contract_at(db, lineage, digest):
+        row = db.execute('SELECT body FROM contracts WHERE lineage=? AND digest=?',
+                         (lineage, digest)).fetchone()
+        if row is None:
+            raise HistoryError('UNKNOWN_CONTRACT')
+        return json.loads(row['body'])
+
+    def contract_at(self, lineage, digest):
+        with closing(self._connect()) as db:
+            return self._contract_at(db, lineage, digest)
+
+    @staticmethod
+    def _resume_record(db, lineage, successor):
+        exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='progress_resumes'").fetchone()
+        if not exists:
+            return None
+        row = db.execute('SELECT receipt FROM progress_resumes WHERE task=? AND successor=?',
+                         (lineage, successor)).fetchone()
+        return json.loads(row['receipt']) if row else None
+
+    def resume_context(self, lineage, successor):
+        """The approved starting point for an agent that still needs to make its first repair."""
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN')
+            if self._lineage(db, lineage)['head'] != successor:
+                return None
+            attempted = db.execute('SELECT 1 FROM runs WHERE lineage=? AND contract_digest=? LIMIT 1',
+                                   (lineage, successor)).fetchone()
+            return None if attempted else self._resume_record(db, lineage, successor)
+
+    @staticmethod
+    def _resume_limits(db, task, last):
+        used = db.execute('SELECT sum(calls),sum(seconds) FROM runs WHERE lineage=?', (task['id'],)).fetchone()
+        remaining = dict(remaining_revisions=task['max_revisions']+1-last['attempt'],
+                         remaining_calls=task['max_calls']-used[0], remaining_seconds=task['max_seconds']-used[1],
+                         remaining_requests=task['max_requests']-task['requests_used'])
+        for key, required, code in (('remaining_revisions', 1, 'REVISION_LIMIT'),
+                                    ('remaining_calls', last['calls'], 'CALL_BUDGET'),
+                                    ('remaining_seconds', last['seconds'], 'TIME_BUDGET'),
+                                    ('remaining_requests', 1, 'REQUEST_BUDGET')):
+            if remaining[key] < required:
+                raise HistoryError(code)
+        return remaining
+
+    def _replay_resume(self, db, task, source, frozen, policy):
+        previous = best = None
+        ids = {item['id'] for item in frozen['checklist']['items']}
+        for row in db.execute('SELECT * FROM runs WHERE lineage=? AND contract_digest=? ORDER BY attempt',
+                              (task['id'], source)):
+            if row['state'] != 'FINISHED' or not row['finished_at']:
+                raise HistoryError('OUTCOME_UNKNOWN')
+            current = self._view(row, task['max_revisions'])
+            result = current['result']
+            if (not result or result.get('verdict') != 'CHANGES_REQUIRED' or
+                    any('checker_input_digest' in value for value in result.get('receipts', {}).values())):
+                raise HistoryError('PROGRESS_RESUME_INELIGIBLE')
+            decision, stop = progress.assess(policy, ids, current, result, previous=previous, best=best,
+                                             uncertain=False)
+            if stop:
+                raise HistoryError('PROGRESS_RESUME_INELIGIBLE', details={'attempt': row['attempt'], 'stop_reason': stop})
+            result['progress'] = decision
+            if decision['best_run_id'] == current['run_id']:
+                best = current
+            previous = current
+        decision = previous['result']['progress']
+        if decision.get('continuation_basis') not in ('metric_gain', 'coverage_gain'):
+            raise HistoryError('PROGRESS_RESUME_INELIGIBLE')
+        return decision
+
+    @staticmethod
+    def _successor(source, relocated):
+        """Service proves the path relocation; history independently preserves all non-path criteria."""
+        criteria = source.get('criteria')
+        if relocated is not None and relocated != criteria:
+            if not criteria or set(criteria) != set(relocated):
+                raise HistoryError('PROGRESS_CRITERIA_CHANGED')
+            movable = {'root', 'config', 'programs'}
+            if any(criteria[k] != relocated[k] for k in criteria.keys() - movable):
+                raise HistoryError('PROGRESS_CRITERIA_CHANGED')
+            old, new = criteria['programs'], relocated['programs']
+            if set(old) != set(new) or any(
+                    old[k] != new[k] and not (isinstance(old[k], list) and isinstance(new[k], list)
+                    and len(old[k]) == len(new[k]) == 3 and old[k][2] == new[k][2]) for k in old):
+                raise HistoryError('PROGRESS_CRITERIA_CHANGED')
+        frozen = dict(source, repair_policy={**source['repair_policy'], 'version': 3})
+        if relocated is not None:
+            frozen['criteria'] = relocated
+        return frozen
+
+    def resume_progress(self, lineage, *, contract, run_id, snapshot, reason, apply=False, successor_criteria=None):
+        """Preview or adopt a reviewed successor without modifying any source receipt or reservation."""
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 4096:
+            raise HistoryError('INVALID_RESUME_REASON')
+        if apply and self.readonly:
+            raise HistoryError('READ_ONLY_HISTORY')
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE' if apply else 'BEGIN')
+            task = self._lineage(db, lineage)
+            source = self._contract_at(db, lineage, contract)
+            if inputs.digest(source) != contract:
+                raise HistoryError('CONTRACT_DIGEST_CONFLICT')
+            old_policy = self._policy(source)
+            if not old_policy or old_policy['version'] != 2:
+                raise HistoryError('PROGRESS_RESUME_INELIGIBLE')
+            frozen = self._successor(source, successor_criteria)
+            successor = inputs.digest(frozen)
+            event = self._resume_record(db, lineage, successor)
+            if event:
+                if (task['head'] != successor or event['previous_contract'] != contract
+                        or (run_id, snapshot, reason) != (event['run_id'], event['snapshot'], event['reason'])):
+                    raise HistoryError('PROGRESS_RESUME_CONFLICT')
+                return event
+            if task['head'] != contract:
+                raise HistoryError('STALE_CONTRACT')
+            if db.execute('SELECT 1 FROM contracts WHERE lineage=? AND digest=?', (lineage, successor)).fetchone():
+                raise HistoryError('PROGRESS_RESUME_CONFLICT')
+            last = db.execute('SELECT * FROM runs WHERE lineage=? ORDER BY attempt DESC LIMIT 1', (lineage,)).fetchone()
+            if (not last or last['run_id'] != run_id or last['input_digest'] != snapshot
+                    or last['contract_digest'] != contract or last['state'] != 'FINISHED'
+                    or last['stop_reason'] != 'NO_PROGRESS'):
+                raise HistoryError('PROGRESS_RESUME_INELIGIBLE')
+            remaining = self._resume_limits(db, task, last)
+            decision = self._replay_resume(db, task, contract, frozen, self._policy(frozen))
+            event = dict(task=lineage, previous_contract=contract, contract=successor, run_id=run_id, snapshot=snapshot,
+                         reason=reason, progress=decision, **remaining, state='ELIGIBLE')
+            if apply:
+                event.update(state='APPLIED', reviewed_at=_now())
+                db.execute('INSERT INTO contracts VALUES (?,?,?,?,?)', (lineage, successor, _json(frozen), contract, reason))
+                db.execute('UPDATE lineages SET head=? WHERE id=?', (successor, lineage))
+                db.execute("""CREATE TABLE IF NOT EXISTS progress_resumes (
+                    task TEXT NOT NULL, successor TEXT NOT NULL, receipt TEXT NOT NULL,
+                    PRIMARY KEY(task,successor), FOREIGN KEY(task,successor) REFERENCES contracts(lineage,digest)
+                )""")
+                db.execute('INSERT INTO progress_resumes VALUES (?,?,?)', (lineage, successor, _json(event)))
+            return event
 
     @staticmethod
     def _budget_revision(db, lineage):
@@ -384,6 +530,10 @@ class History:
             if existing:
                 db.execute('INSERT INTO requests VALUES (?,?,?)', (lineage, request_id, existing['run_id']))
                 return False, self._view(existing, task['max_revisions'])
+            bridge = self._resume_record(db, lineage, contract_digest) if policy and policy['version'] == 3 else None
+            if bridge and db.execute('SELECT 1 FROM runs WHERE lineage=? AND contract_digest=? AND input_digest=?',
+                                     (lineage, bridge['previous_contract'], input_digest)).fetchone():
+                raise HistoryError('PREVIOUS_SNAPSHOT')
             previous = db.execute('SELECT * FROM runs WHERE lineage=? ORDER BY attempt DESC LIMIT 1',
                                   (lineage,)).fetchone()
             revision = self._budget_revision(db, lineage)
@@ -433,17 +583,32 @@ class History:
         if not run_id:
             return None
         best = self._run(db, run_id)
-        if (best['lineage'] != prior['lineage'] or best['contract_digest'] != prior['contract_digest']
+        allowed_contracts = {prior['contract_digest']}
+        if best['contract_digest'] != prior['contract_digest']:
+            bridge = self._resume_record(db, prior['lineage'], prior['contract_digest'])
+            if bridge:
+                allowed_contracts.add(bridge['previous_contract'])
+        if (best['lineage'] != prior['lineage'] or best['contract_digest'] not in allowed_contracts
                 or best['attempt'] > prior['attempt'] or best['state'] != 'FINISHED'
                 or best['input_digest'] != snapshot or best['attempt'] != attempt):
             raise HistoryError('INCUMBENT_MISMATCH')
         return self._view(best, limit)
+
+    def _resume_prior(self, db, lineage, successor, limit):
+        bridge = self._resume_record(db, lineage, successor)
+        if bridge is None:
+            return None
+        prior = self._view(self._run(db, bridge['run_id']), limit)
+        prior['result']['progress'] = bridge['progress']
+        return prior
 
     def _assess(self, db, row, task, contract, result, uncertain):
         prior_row = db.execute('''SELECT * FROM runs WHERE lineage=? AND contract_digest=?
                                   AND attempt<? ORDER BY attempt DESC LIMIT 1''',
                                (row['lineage'], row['contract_digest'], row['attempt'])).fetchone()
         prior = self._view(prior_row, task['max_revisions']) if prior_row else None
+        if prior is None and contract['repair_policy']['version'] == 3:
+            prior = self._resume_prior(db, row['lineage'], row['contract_digest'], task['max_revisions'])
         best = self._incumbent(db, prior, task['max_revisions'])
         expected_ids = {i['id'] for i in contract['checklist']['items']}
         return progress.assess(self._policy(contract), expected_ids, row, result,
@@ -600,6 +765,10 @@ class History:
                                 AND finished_at IS NOT NULL ORDER BY attempt DESC LIMIT 1''',
                              (lineage, contract_digest, attempt)).fetchone()
             prior = self._view(row, task['max_revisions']) if row else None
+            if prior is None:
+                source = self._resume_prior(db, lineage, contract_digest, task['max_revisions'])
+                if source and source['attempt'] <= attempt:
+                    prior = source
             return self._incumbent(db, prior, task['max_revisions'], candidate)
 
     def status(self, run_id):

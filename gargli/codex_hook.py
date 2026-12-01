@@ -114,8 +114,20 @@ def stop_response(event, config_path, contract):
             return _time_budget_notice(budget)
         if cause:
             return _notice("The QA lineage has an unresolved stop. Inspect its status before proceeding.")
-        category = "submit"
-        reason = f"The implementation has no QA run for its {limit} registered items."
+        resume = snapshot.get("repair_resume")
+        if resume:
+            run_id = resume["run_id"]
+            if resume["next_action"] == "revise":
+                category = "repair"
+                reason = ("This task resumed from a measured QA run. Read gargli_status with no arguments "
+                          "for its repair_guidance, then repair the product before submitting.")
+            elif resume["next_action"] == "submit":
+                category, reason = "submit", "The target has changed since the reviewed repair resumed."
+            else:
+                return _notice("The reviewed repair cannot continue. Report the blocker.")
+        else:
+            category = "submit"
+            reason = f"The implementation has no QA run for its {limit} registered items."
 
     if not _claim(service, contract, run_id, category, session):
         return _notice("The previous QA continuation has no new evidence. Report the incomplete verification.")

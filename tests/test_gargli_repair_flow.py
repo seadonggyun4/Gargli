@@ -1,5 +1,7 @@
 """Run the same fifteen registered cases through repairs, regression and recovery."""
 import json
+import shutil
+import subprocess
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -7,6 +9,8 @@ import unittest
 from unittest.mock import patch
 
 from gargli import inputs
+from gargli.progress import repair_policy
+from gargli.codex_hook import stop_response
 from gargli.mcp_tools import ToolSession
 from gargli.service import Service
 
@@ -107,8 +111,11 @@ class RepairFlowTests(unittest.TestCase):
         self.assertEqual(duplicate["best_run_id"], best["run_id"])
         self.assertEqual(duplicate["latest_run_id"], best["run_id"])
 
-    def test_mixed_coverage_checkpoint_is_recoverable_alongside_strict_best(self):
-        self.mcp.call("gargli_register", {"checklist": self.checklist})
+    def test_v2_mixed_coverage_checkpoint_is_recoverable_alongside_strict_best(self):
+        svc = Service(self.config, self.db)
+        frozen = {"checklist": inputs.checklist(self.checklist), "criteria": svc._criteria(),
+                  "repair_policy": repair_policy(svc.config.get("repair"), version=2)}
+        svc.history.register(svc.task, inputs.digest(frozen), frozen)
         self.set_distances(1, first=1)
         strict_bytes = self.file.read_bytes()
         first = self.submit("baseline")
@@ -136,6 +143,60 @@ class RepairFlowTests(unittest.TestCase):
                                  (expected["run_id"], expected["input_digest"]))
                 self.assertEqual((dest / self.file.name).read_bytes(), data)
         self.assertEqual(self.file.read_bytes(), product)
+
+    def test_operator_resumes_copy_then_hook_requires_repair_before_first_successor_run(self):
+        svc = Service(self.config, self.db)
+        frozen = {"checklist": inputs.checklist(self.checklist), "criteria": svc._criteria(),
+                  "repair_policy": repair_policy(version=2)}
+        old = inputs.digest(frozen)
+        svc.history.register(svc.task, old, frozen)
+        for i, (flow, desktop, mobile) in enumerate(((1, 2, 1.5), (1, 2, 1.7),
+                                                    (0, 1.8, 1.7), (0, 1.55, 1.7))):
+            self.file.write_text(json.dumps([flow, desktop, mobile] + [0] * 12))
+            last = self.submit(f"source-{i}")
+        self.assertEqual(last["stop_reason"], "NO_PROGRESS")
+        source_bytes = self.db.read_bytes()
+        copy = self.root.parent / "continuation"
+        shutil.copytree(self.root, copy)
+        config, db = copy / self.config.name, copy / ".gargli/history.db"
+        command = [sys.executable, "-B", "-m", "gargli", "--config", str(config), "resume-progress",
+                   "--contract", old, "--run-id", last["run_id"], "--snapshot", last["input_digest"],
+                   "--reason", "Review measured progress on the same inputs", "--source-config", str(self.config)]
+        def cli(*args):
+            completed = subprocess.run([*command, *args], capture_output=True, text=True, timeout=20)
+            return json.loads(completed.stdout)
+        preview = cli()
+        self.assertEqual(preview["state"], "ELIGIBLE")
+        successor = preview["contract"]
+        self.assertEqual(cli("--apply", "f"*64)["error"], "PROGRESS_RESUME_DIGEST_MISMATCH")
+        self.assertEqual(db.read_bytes(), source_bytes)
+
+        original_config = config.read_text()
+        changed = json.loads(original_config)
+        changed["checkers"]["layout"]["progress_metrics"]["distance"]["min_delta"] = 0.2
+        config.write_text(json.dumps(changed))
+        self.assertEqual(cli("--apply", successor)["error"], "PROGRESS_CRITERIA_CHANGED")
+        config.write_text(original_config)
+        self.assertEqual(cli("--apply", successor)["state"], "APPLIED")
+        mcp = ToolSession(config)
+        snap = mcp.call("gargli_status", {})
+        self.assertEqual(snap["repair_resume"]["next_action"], "revise")
+        self.assertEqual(snap["repair_guidance"]["continuation_basis"], "metric_gain")
+        self.assertEqual(len(snap["repair_guidance"]["protect_items"]), 13)
+        event = {"hook_event_name": "Stop", "cwd": str(copy.resolve()), "session_id": "resume-test"}
+        self.assertIn("repair the product", stop_response(event, config.resolve(), successor)["reason"])
+        self.assertNotIn("decision", stop_response(event, config.resolve(), successor))
+        historical = mcp.call("gargli_status", {"run_id": last["run_id"]})
+        self.assertEqual(historical["result"], last["result"])
+        self.assertEqual(historical["current_verdict"], "STALE")
+        (copy / self.file.name).write_text(json.dumps([0] * 15))
+        ready = mcp.call("gargli_status", {})
+        self.assertEqual(ready["repair_resume"]["next_action"], "submit")
+        passed = mcp.call("gargli_submit", {"contract": successor, "snapshot": ready["snapshot"],
+                                            "request_id": "changed-product"})
+        self.assertEqual((passed["attempt"], passed["current_verdict"]), (5, "PASSED"))
+        self.assertNotIn("repair_resume", mcp.call("gargli_status", {}))
+        self.assertEqual(self.db.read_bytes(), source_bytes)
 
     def test_interrupted_reservation_can_recover_prior_bytes_without_settling_the_request(self):
         registered = self.mcp.call("gargli_register", {"checklist": self.checklist})
@@ -185,4 +246,4 @@ class RepairFlowTests(unittest.TestCase):
             svc.recover_best(observed["run_id"], self.root.parent / "missing", candidate="coverage")
         current = svc.register(self.checklist, previous=signature, reason="Review coverage repair policy")
         self.assertNotEqual(current["contract"], signature)
-        self.assertEqual(svc.history.contract(svc.task)[1]["repair_policy"]["version"], 2)
+        self.assertEqual(svc.history.contract(svc.task)[1]["repair_policy"]["version"], 3)

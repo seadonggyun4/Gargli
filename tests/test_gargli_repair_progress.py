@@ -22,7 +22,7 @@ def measure(value, direction="minimize", delta=0.5):
 
 class RepairPolicyTests(unittest.TestCase):
     def test_normalize_and_bound_operator_limits(self):
-        self.assertEqual(repair_policy(), {"version": 2, "max_revisions": 12, "patience": 2})
+        self.assertEqual(repair_policy(), {"version": 3, "max_revisions": 12, "patience": 2})
         self.assertEqual(repair_policy({"max_revisions": 0, "patience": 1})["max_revisions"], 0)
         for bad in (1, [], {"new": True}, {"max_revisions": False}, {"max_revisions": -1},
                     {"max_revisions": 65}, {"patience": 0}, {"patience": 1.5}, {"patience": 17}):

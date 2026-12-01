@@ -32,9 +32,11 @@ When a focused case has localized evidence, `location` supplies viewport geometr
 
 When several checklist IDs use the same checker and case, each item keeps its own verdict, observation and evidence receipt. An alias can identify the item containing its geometry with `visual_evidence.visual_item_id`. Identical focus locations for that case use `location_item_id` to reference the first matching focus entry. Preview indices follow focus order, including when the first focused item is an alias.
 
-The comparable best and the saved coverage candidate can identify different runs. A continuation for a new passing set asks the active agent to protect its new passes and target the regression. Recover either saved version into a fresh directory using the CLI. Resubmission always checks the actual current target. [Repair and checkpoint rules](qa.md#continue-repairs-while-the-product-improves)
+The best comparable run and the saved run with the broadest passing set can differ. For a mixed result under repair policy 3, `repair_guidance.continuation_basis` explains why another repair is available. `coverage_gain` identifies additional passing cases to protect. `metric_gain` identifies measurable progress on a failing case while previous passes remain intact. The CLI can recover either saved version into a fresh directory. Each submission checks the current target. [Repair and checkpoint rules](qa.md#continue-repairs-while-the-product-improves)
 
 A `TIME_BUDGET` response supplies the reserved seconds, limit, next reservation and shortfall. The operator can review an increase using the local CLI. The three MCP tools and the Stop hook keep their existing permissions. A `CHECKER_REVIEW_REQUIRED` stop asks the operator to inspect the checker and the affected unverified cases before continuing. [Operator commands and checker reports](qa.md#manage-the-tasks-reserved-checker-time)
+
+After an operator resumes a stopped mixed repair, `gargli_status({})` identifies the source run in `repair_resume`. Follow its `next_action`. For `revise`, protect the passing cases listed in `repair_guidance`, edit the target, and submit its changed snapshot against the successor contract. The three MCP tools have no operator resume operation. [Review and resume a stopped repair](qa.md#resume-a-measured-mixed-repair)
 
 ## Agent instructions
 

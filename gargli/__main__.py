@@ -28,6 +28,13 @@ def main(argv=None):
     change.add_argument("--limit", required=True, type=int)
     change.add_argument("--change-id", required=True)
     change.add_argument("--reason", required=True)
+    resume = commands.add_parser("resume-progress", help="review a stopped repair under the measured continuation policy")
+    resume.add_argument("--contract", required=True, help="current stopped version 2 contract SHA-256")
+    resume.add_argument("--run-id", required=True, help="last finished NO_PROGRESS run")
+    resume.add_argument("--snapshot", required=True, help="exact stopped target SHA-256")
+    resume.add_argument("--reason", required=True)
+    resume.add_argument("--source-config", type=Path, help="original frozen configuration when reviewing a relocated copy")
+    resume.add_argument("--apply", metavar="REVIEWED_SUCCESSOR_SHA256", help="publish the exact previewed successor")
     submit = commands.add_parser("submit")
     for arg in ("contract", "snapshot", "request"):
         submit.add_argument("--" + arg, required=True)
@@ -42,14 +49,19 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         state = args.state or args.config.parent / ".gargli" / "history.db"
-        if args.action == "set-time-budget" and not state.is_file():
+        if args.action in ("set-time-budget", "resume-progress") and not state.is_file():
             raise ValueError("select an existing registered task history")
-        service = Service(args.config, state, readonly=args.action in ("snapshot", "status", "recover-best", "time-budget"))
+        readonly = args.action in ("snapshot", "status", "recover-best", "time-budget") or (
+            args.action == "resume-progress" and args.apply is None)
+        service = Service(args.config, state, readonly=readonly)
         if args.action in ("register", "revise"):
             result = service.register(load(args.checklist), previous=getattr(args, "previous", None),
                                       reason=getattr(args, "reason", None))
         elif args.action == "submit":
             result = service.submit(args.contract, args.snapshot, args.request)
+        elif args.action == "resume-progress":
+            result = service.resume_progress(args.contract, args.run_id, args.snapshot, args.reason,
+                                             source_config=args.source_config, approved=args.apply)
         elif args.action == "recover-best":
             result = service.recover_best(args.run_id, args.destination, candidate=args.candidate)
         elif args.action == "snapshot":
