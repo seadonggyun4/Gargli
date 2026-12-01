@@ -14,12 +14,26 @@
 1. **Frontend design and requirements.** The agent turns the HTML mockup and product brief into a checklist. Check the rendered page against the design at the specified screen sizes, and exercise the interactions and states required by the brief.
 2. **Source implementation.** Run the project's existing tests on the submitted code to verify individual requirements. For example, an invalid login should return HTTP 401 without issuing a session cookie.
 
-```text
-Agent registers checklist → Gargli runs named cases on the submitted snapshot
-                                  ├─ all cases pass → report the checked scope
-                                  ├─ fixable issue → return evidence to the agent
-                                  └─ drift, uncertainty or budget reached → stop
+## Architecture and design patterns
+
+Gargli is a modular Python application that runs locally. The CLI and MCP server share one QA service. In a development conversation, Codex or Claude edits the product and Gargli checks each submitted version against the registered criteria.
+
+```mermaid
+flowchart TD
+    Register["Codex or Claude registers the checklist once"] --> Check["Gargli checks the submitted snapshot"]
+    Check -->|revise| Feedback["Gargli returns failure evidence and passing cases to protect"]
+    Feedback --> Edit["Codex or Claude edits the product"]
+    Edit -->|Submit the new snapshot under the same criteria| Check
+    Check -->|report| Report["Agent confirms the run still passes and reports the checked scope"]
+    Check -->|stop| Stop["Agent reports the reason for stopping"]
 ```
+
+| Pattern | How Gargli uses it |
+| --- | --- |
+| Service layer | Both entry points use the same rules for registration, submission and status. The service checks the criteria and target snapshot before and after running the checks. [Service](gargli/service.py) |
+| Checker adapters | Adapters translate project test results and Playwright reports into per-item observations. A case with no observed result stays unverified. [Adapters](gargli/adapters.py) |
+| Run history and checkpoints | SQLite records the contract, submissions and results. Separate file checkpoints preserve recoverable target snapshots. [History](gargli/history.py) · [Checkpoints](gargli/checkpoints.py) |
+| Bounded feedback loop | Gargli compares individual items with the best retained run and returns evidence for the next edit. Stale or uncertain results, stalled progress and exhausted budgets can stop the loop. [Progress](gargli/progress.py) · [Repair guidance](gargli/guidance.py) |
 
 When a layout check fails, the active agent can see where the pixels changed, compare reference, current and difference thumbnails, and inspect measured element offsets. Repair guidance identifies the cases to protect and any regressions since the retained best. [Visual evidence](docs/qa.md#locate-a-visual-failure) · [MCP repair response](docs/mcp.md#read-a-repair-response)
 
