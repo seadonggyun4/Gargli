@@ -37,6 +37,23 @@ flowchart TD
 | Run history and checkpoints | SQLite records the contract, submissions and results. Separate file checkpoints preserve recoverable target snapshots. [History](gargli/history.py) · [Checkpoints](gargli/checkpoints.py) |
 | Bounded feedback loop | Gargli compares individual items with the best retained run and returns evidence for the next edit. Stale or uncertain results, stalled progress and exhausted budgets can stop the loop. [Progress](gargli/progress.py) · [Repair guidance](gargli/guidance.py) |
 
+## Gargli 0.6.0 · Diagnosing layout failures
+
+When a trusted browser checker supplies DOM measurements for the exact screenshots it scored, Gargli can show Codex or Claude which element changed size, where text wrapped, and how the parent positioned it. The feedback separates measurements from possible causes and flags an identical rendered image across changed submissions. The agent can then check whether an edit affected the failing screen. [Layout diagnostics](docs/qa.md#supply-dom-measurements-for-a-layout-failure)
+
+New checklists use repair policy 3. If an earlier regression remains, a repair can continue when it makes a new measurable gain and preserves the protected passes. Operators can use `resume-progress` to review an eligible version 2 run stopped for lack of progress. Prior results, used attempts and reserved checker time carry forward. [Repair and resume rules](docs/qa.md#resume-a-measured-mixed-repair)
+
+### test1 · Repairing an existing build and starting from scratch
+
+Two Codex sessions used the same HTML design and 15 checks, with one initial request per session and no follow-up hints. Each row is one run.
+
+| Starting point | Initial request | Checks passed per scored snapshot | Independent recheck |
+| --- | --- | --- | --- |
+| Existing React and Tailwind build at 14/15 | Fix the remaining mobile message-management screen and preserve the 14 passes. The request named the screen but gave no diagnosis. | 14 → 14 → 15 | **15/15** |
+| Empty React and Tailwind starter | Implement the design’s screens and interactions. The request contained no QA instruction. | 5 → 12 → 15 | **15/15** |
+
+In the repair run, the share of changed pixels on the remaining screen fell from 6.711% to 1.339% to 0.397%. Both runs kept the original visual criteria. A pixel counted as changed when any RGB channel differed by more than 16. Passing required at most 1% changed pixels and a mean channel error of at most 2. The previous checker independently scored both final builds at 15/15, with zero unverified checks, and reproduced every per-case result, error measurement and screenshot digest.
+
 ## P6 · Three React and Tailwind builds from one HTML design
 
 On December 1, 2026, three fresh Codex sessions each received the same implementation request once. The request did not mention QA. Each session started with the same HTML design, an empty React and Tailwind project and the same 15 checks. With the project’s Gargli Stop hook enabled, Codex edited the source and resubmitted it in the same conversation.
