@@ -1,6 +1,6 @@
 {
   "name": "gargli",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Verify a local QA checklist with the project's configured test runners.",
   "author": {
     "name": "Gargli contributors",
