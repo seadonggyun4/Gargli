@@ -15,6 +15,7 @@ dependencies = []
 [project.scripts]
 gargli = "gargli.__main__:main"
 gargli-mcp = "gargli.mcp:main"
+gargli-codex-hook = "gargli.codex_hook:main"
 
 [tool.setuptools]
 packages = ["gargli"]

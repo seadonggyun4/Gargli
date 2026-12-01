@@ -106,16 +106,14 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(run["current_verdict"], "UNVERIFIED")
         self.assertEqual(run["calls"], 0)
 
-    def test_changed_target_repeated_failure_stops(self):
-        self.runner.write_text('print(\'{"cases":[{"id":"valid","observed":"wrong response","status":"FAIL"}]}\')')
+    def test_missing_case_blocks_repair_even_with_an_observed_failure(self):
+        self.runner.write_text("""print('{"cases":[{"id":"valid","observed":"wrong response","status":"FAIL"}]}')""")
         self.register()
-        self.assertEqual(self.submit()["next_action"], "revise")
+        run = self.submit()
+        self.assertEqual((run["next_action"], run["stop_reason"]), ("stop", "MISSING_EVIDENCE"))
         self.product.write_text(self.product.read_text() + "\n")
-        run = self.submit("second")
-        self.assertEqual((run["next_action"], run["stop_reason"]), ("stop", "REPEATED_FAILURE"))
-        self.product.write_text(self.product.read_text() + "\n")
-        with self.assertRaisesRegex(HistoryError, "REPEATED_FAILURE"):
-            self.submit("third")
+        with self.assertRaisesRegex(HistoryError, "MISSING_EVIDENCE"):
+            self.submit("second")
 
     def test_invalid_or_duplicate_contract_and_input(self):
         self.checklist["items"].append(self.checklist["items"][0])

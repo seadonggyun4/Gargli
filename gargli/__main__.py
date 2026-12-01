@@ -25,15 +25,22 @@ def main(argv=None):
     lookup = commands.add_parser("status").add_mutually_exclusive_group(required=True)
     lookup.add_argument("run_id", nargs="?")
     lookup.add_argument("--request-id", help="look up the original run by its submission ID")
+    recovery = commands.add_parser("recover-best", help="copy the best inspected target into a fresh directory")
+    recovery.add_argument("--candidate", choices=("best", "coverage"), default="best",
+                          help="select the comparable best or the retained coverage candidate")
+    recovery.add_argument("run_id")
+    recovery.add_argument("destination", type=Path)
     args = parser.parse_args(argv)
     try:
         service = Service(args.config, args.state or args.config.parent / ".gargli" / "history.db",
-                          readonly=args.action in ("snapshot", "status"))
+                          readonly=args.action in ("snapshot", "status", "recover-best"))
         if args.action in ("register", "revise"):
             result = service.register(load(args.checklist), previous=getattr(args, "previous", None),
                                       reason=getattr(args, "reason", None))
         elif args.action == "submit":
             result = service.submit(args.contract, args.snapshot, args.request)
+        elif args.action == "recover-best":
+            result = service.recover_best(args.run_id, args.destination, candidate=args.candidate)
         elif args.action == "snapshot":
             result = service.snapshot()
         else:

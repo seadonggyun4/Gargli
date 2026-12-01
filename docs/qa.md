@@ -2,7 +2,7 @@
 
 The operator selects a project and its trusted commands. The agent registers the intended cases, submits a specific snapshot and consumes the resulting item-level feedback. A login API checklist runs only its configured API checker.
 
-For the same service in a Codex or Claude conversation, see the [MCP guide](mcp.md).
+To use the same service in Codex or in a regular chat in Claude Desktop on macOS, follow the [MCP guide](mcp.md).
 
 ## Run the example
 
@@ -65,11 +65,31 @@ The trusted Playwright test exercises the submitted checkout and attaches the fo
 | Attachment | Required contents |
 | --- | --- |
 | `gargli-browser` (`application/json`) | The observed `screen`, `state`, `viewport` with integer `width` and `height` (1–4096), and `target_sha256` of the actual document bytes used by the browser. |
-| `gargli-screenshot` (`image/png`) | Only required for a reference comparison. Capture the full registered viewport at CSS scale. Use the same rendering environment as the reference. |
+| `gargli-screenshot` (`image/png`) | Required for a reference comparison. Capture the full registered viewport at CSS scale. Use the same rendering environment as the reference. |
+| `gargli-elements` (`application/json`, optional) | The checker may supply `viewport`, `reference_sha256`, `current_sha256` and `elements` measured in both renders. Use the element shape below. Both image digests and the viewport must match the comparison. |
 
-The visual check compares **encoded PNG bytes exactly**. It supports non-interlaced 8-bit RGB/RGBA screenshots up to 2 MiB with the registered dimensions. A different encoding of the same pixels can produce `VISUAL_MISMATCH`. The history keeps the reference, screenshot and observation digests. The MCP response omits raw images. Missing or malformed attachments, different document bytes, or a different screen, state or viewport yield `UNVERIFIED`. A change to an existing reference requires baseline review. [Playwright guidance on screenshot environments](https://playwright.dev/docs/test-snapshots)
+The visual check compares **encoded PNG bytes exactly**. It supports non-interlaced 8-bit RGB/RGBA screenshots up to 2 MiB with the registered dimensions. A different encoding of the same pixels can produce `VISUAL_MISMATCH`. The history records the observed document and screenshot digests. When encoded images differ and the comparison fits the pixel budget, Gargli also records their decoded pixel differences. Missing or malformed attachments, different document bytes, or a different screen, state or viewport yield `UNVERIFIED`. A change to an existing reference requires baseline review. [Playwright guidance on screenshot environments](https://playwright.dev/docs/test-snapshots)
 
 The example exercises a self-contained HTML page and checks the main navigation response. For a page that loads scripts, styles or an API, the trusted checker must also bind these dependencies to the submitted checkout. The main-document digest alone establishes only that document's identity. A separately running deployment with unknown inputs uses `external-service` and yields `UNVERIFIED`.
+
+### Locate a visual failure
+
+On a browser mismatch, inspect the item's `visual_evidence`. The `bbox` encloses every changed RGBA pixel. Coordinates start at the top left of the registered viewport. Up to eight disjoint `patches` locate the tiles with the most changed pixels. Each patch has its own count. The global count includes the whole viewport even when only eight patches fit. An encoding-only mismatch has zero changed pixels, an empty patch list and a null bounding box. The browser computes `diff_sha256` over a full-resolution grayscale PNG mask with changes in white and equal pixels in black.
+
+For an existing `cases-json` grader, add an optional `visual` object to its reported case. The following fields describe that same case in the current checker invocation.
+
+| Field | Value |
+| --- | --- |
+| `viewport` | Integer CSS pixel `width` and `height`, each 1–4096. Capture at one image pixel per CSS pixel. |
+| `reference_sha256`, `current_sha256`, `diff_sha256` | Lowercase SHA-256 digests of the grader's original reference, candidate and difference images. |
+| `changed_pixels`, `bbox`, `patches` | Count of changed pixels, their exact bounding rectangle and up to eight disjoint tile rectangles with a `changed_pixels` count each. Use integer `x`, `y`, `width`, `height`. For zero changes use `null` and `[]`. |
+| `elements` (optional) | Up to eight unique, observed labels with `reference` and `current` rectangles, in viewport CSS pixels. Fractional DOM coordinates are accepted. Omit ambiguous matches. |
+| `threshold` (optional) | The grader may report the `metric`, its numeric `observed` value and its `maximum` in the same unit. The checker still supplies the case verdict. |
+| `previews` (optional) | Three full-viewport thumbnails under `reference`, `current`, `diff`. Each entry contains integer `width`, `height` and a base64 PNG `body`. All three share dimensions and viewport proportions. Each PNG must be non-interlaced 8-bit RGB/RGBA, at most 128 × 128 pixels and 12 KiB. |
+
+For example, if the checker measures a heading at `(16, 28, 80, 20)` in the reference and `(16, 34, 80, 20)` in the current render, the returned element offset is `{"x":0,"y":6,"width":0,"height":0}`. Inspect that heading and its surrounding layout in the product source. Screenshot differences alone establish where pixels changed. The CSS cause requires inspecting the implementation.
+
+Gargli labels a built-in comparison `source=browser` and a grader observation `source=checker`. Optional DOM bounds come from the checker in both paths. The grader attests to the relationship between its full images and its thumbnails. Gargli validates the thumbnail PNGs, hashes their bytes and binds the case to the checker's stdout receipt. The payload accepts inline bytes only. Malformed grader geometry produces `visual_evidence_issue=INVALID_VISUAL_EVIDENCE`. A 128 KiB budget per submission covers the encoded thumbnail bodies of failed cases. If a triplet exceeds the remaining budget, `preview_issue=PREVIEW_BUDGET` accompanies the geometry. The registered checks determine acceptance. [Viewing previews in an agent conversation](mcp.md#read-a-repair-response)
 
 ### Try the browser example
 
@@ -93,6 +113,31 @@ For an ordinary fix, keep the contract, change the target, take a new snapshot a
 
 SQLite reserves the attempt before launching the first checker. An identical submission can reuse the stored result. A crash with an unsettled reservation leaves `OUTCOME_UNKNOWN` and blocks further dispatch. Use `status RUN_ID` or, if the response was lost, `status --request-id REQUEST_ID` to read the original run and its current applicability from the existing database. Run IDs, evidence digests, bounded observation text and timestamps support that inspection. A digest identifies bytes and cannot independently establish that a checker's claim is true.
 
-The local limits allow an initial inspection and three changed submissions. Repeated failure on two successive attempts or a failure returning in an A/B/A sequence stops automatic revision. The cumulative reservation limits are 256 checker invocations, 3,600 seconds of configured checker time and 256 accepted submission requests. Per-command timeout defaults to 30 seconds (maximum 300). Combined stdout and stderr capture is capped at 4 MiB. The agent reads the next action in its current session.
+## Continue repairs while the product improves
+
+A new checklist allows an initial submission plus 12 changed submissions by default. The default patience is two consecutive comparable submissions without a new best. The coverage rule below allows a targeted continuation when a submission reaches that limit. To choose different limits **before registration**, set `"repair": {"max_revisions": 12, "patience": 2}` in the operator config. The supported ranges are 0–64 revisions and 1–16 consecutive non-improvements. The lineage also shares ceilings of 256 checker invocations, 3,600 seconds of reserved checker time and 256 accepted submission requests. The per-command timeout defaults to 30 seconds (maximum 300). Captured stdout and stderr together are capped at 4 MiB.
+
+A new best must preserve the passing cases of the retained best and improve at least one case or measured failure without a meaningful regression elsewhere. For example, 14/15 can remain actionable across several submissions while the last screen moves closer to its reference. A tie, a trade-off or a return to the previous best spends patience. The full checklist must pass on the **current** snapshot. Missing evidence, a judgment call, a changed baseline or an uncertain invocation ends automatic dispatch. A nonzero suite exit attributed to an observed failed case may also mark a sibling case unverified; that sibling must be observed passing before acceptance.
+
+The version 2 policy can retain a second checkpoint, `coverage_candidate`, for the set of passing cases. For example, a layout repair might add a passing mobile screen while increasing the measured error on a still-failing desktop screen. A mixed submission qualifies when its passing set strictly contains the passing sets of the retained coverage candidate, the best, and the preceding submission. The compared runs must have complete case observations and comparable measurements. If this happens at or beyond the patience limit, `targeted_continuation=true` permits a further repair within the remaining budget. The stagnant count keeps accumulating. The next submission must earn its own continuation, improve the best, or finish. A mixed submission that loses an earlier pass spends the usual patience.
+
+For a `cases-json` checker, add this field **to its operator-selected checker definition**:
+
+```json
+"progress_metrics": {"changed_fraction": {"direction": "minimize", "min_delta": 0.001}}
+```
+
+Return the matching case row, for example `{"id":"dashboard","status":"FAIL","observed":"2.891% of pixels differ","metrics":{"changed_fraction":0.02891}}`. Here 0.001 is an absolute change of 0.1 percentage points. A checker can select `maximize` for a score where higher is better. Only declared, finite, typed measurements count. A missing previous measurement cannot demonstrate improvement. Browser references supply the built-in `pixel_difference_fraction` for decoded RGB/RGBA pixels, with a 0.001 minimum change. Differing images share an 8,388,608-pixel measurement budget per checker invocation. The encoded PNG equality requirement still determines visual acceptance. A decoded match with unequal PNG bytes therefore reports distance zero and still fails the exact-image check.
+
+Read `result.progress` for the passed and total counts, the previous comparison run, the retained best run, changed items and the number of consecutive submissions without improvement. Gargli keeps private, digest-verified copies of the declared target files for the best and the retained coverage candidate next to the history database. Preserve that directory with the database. To retrieve the best known to a **particular run**, including the last completed best before an interrupted reservation, choose a new directory outside the project:
+
+```sh
+gargli --config /path/to/gargli.json recover-best RUN_ID /path/to/new-best-directory
+gargli --config /path/to/gargli.json recover-best --candidate coverage RUN_ID /path/to/new-coverage-directory
+```
+
+Recovery checks the snapshot digest before and after copying, includes declared target files and their ordinary permission bits, and never overwrites the live target. It does not reconstruct dependencies outside the target inventory. An incomplete copy is reported at the requested destination. A checkpoint failure during submission stops the loop and preserves the checker observations. The coverage command requires a saved candidate for the selected run. Snapshots shared by both checkpoints use the same stored files. Each distinct retained target can use up to the 256 MiB inventory limit. A submission that returns to a previously inspected failing snapshot stops with `PREVIOUS_SNAPSHOT`. The response includes the original receipt and the latest run ID for recovery.
+
+Reopening an existing checklist preserves its digest and reviewed policy. Older contracts use their original repeat-stop behavior or version 1 progress policy. An operator can adopt the new policy with `revise`, naming the prior digest and a reason. Already consumed attempts and lineage caps carry forward. [Design rationale and sources (Korean)](progress-aware-repair.ko.md)
 
 CLI exit codes are 0 for a successful operation or current pass, 1 for a non-passing decision or snapshot issue, and 2 for invalid input or a rejected operation. All decisions apply only to the registered scope and observed inputs.

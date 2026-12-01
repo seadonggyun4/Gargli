@@ -1,7 +1,7 @@
 global-exclude *
 include pyproject.toml setup.cfg MANIFEST.in LICENSE NOTICE README.md README.ko.md
-include docs/qa.md docs/mcp.md
-include docs/assets/gargli-banner.webp
+include docs/qa.md docs/mcp.md docs/progress-aware-repair.ko.md
+include docs/assets/gargli-banner.gif docs/assets/gargli-banner.webp
 include gargli/*.py
 include examples/login/gargli.json examples/login/checklist.json
 include examples/login/checks/login_test.py examples/login/product/login.py

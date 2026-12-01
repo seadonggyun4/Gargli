@@ -64,7 +64,22 @@ class BrowserFlowTests(unittest.TestCase):
         self.assertEqual(first_rows["COLOR"]["code"], "VISUAL_MISMATCH")
         color = first_rows["COLOR"]["browser_evidence"]
         self.assertNotEqual(color["screenshot_sha256"], color["reference_sha256"])
+        mismatch = first_rows["COLOR"]["progress_metrics"]["pixel_difference_fraction"]
+        self.assertGreater(mismatch["value"], 0)
+        self.assertLessEqual(mismatch["value"], 1)
+        self.assertEqual(mismatch["direction"], "minimize")
         self.assertTrue(all(row["evidence"] for row in first["result"]["feedback"]))
+        # A partial CSS repair still fails both checks. Only the measured area changes.
+        partial = original.replace('aria-label="Online"', 'aria-label="Offline"').replace(
+            "background: #00775c", "background: linear-gradient(to right, #ad3842 50%, #00775c 50%)")
+        self.product.write_text(partial)
+        midway = self.call("submit", contract=contract, snapshot=self.call("status")["snapshot"],
+                           request_id="half-fixed")
+        self.assertEqual(midway["next_action"], "revise", midway)
+        self.assertEqual(midway["result"]["remaining_items"], first["result"]["remaining_items"])
+        self.assertEqual(midway["result"]["progress"]["state"], "improved")
+        half = next(row for row in midway["result"]["items"] if row["id"] == "COLOR")
+        self.assertAlmostEqual(half["progress_metrics"]["pixel_difference_fraction"]["value"], 0.5)
         self.product.write_text(original)
         current = self.call("status")
         self.assertEqual(current["contract"], contract)
@@ -72,6 +87,8 @@ class BrowserFlowTests(unittest.TestCase):
         self.assertEqual(self.call("status", run_id=first["run_id"])["current_verdict"], "STALE")
         last = self.call("submit", contract=contract, snapshot=current["snapshot"], request_id="fixed")
         self.assertEqual((last["current_verdict"], last["next_action"]), ("PASSED", "report"), last)
+        final_color = next(row for row in last["result"]["items"] if row["id"] == "COLOR")
+        self.assertEqual(final_color["progress_metrics"]["pixel_difference_fraction"]["value"], 0)
         self.assertEqual(self.call("status", run_id=last["run_id"]), last)
         self.assertEqual(reference.read_bytes(), design)
         reference.write_bytes(b"modified baseline")

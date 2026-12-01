@@ -7,9 +7,11 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zlib
 
 from gargli.adapters import run_checker
+from gargli.png import ComparisonBudget
 
 
 def attachment(name, mime, body):
@@ -61,6 +63,7 @@ class BrowserReportTests(unittest.TestCase):
                 self.assertEqual(evidence["target_sha256"], self.receipt["target_sha256"])
                 self.assertEqual(evidence["state"], "empty")
                 self.assertNotIn("screenshot_sha256", evidence)
+                self.assertNotIn("progress_metrics", row)
                 if status == "FAIL":
                     self.assertIn("Button still disabled", row["observed"])
 
@@ -115,8 +118,59 @@ class BrowserReportTests(unittest.TestCase):
                 self.assertEqual(row["status"], status)
                 self.assertEqual(row["browser_evidence"]["screenshot_sha256"], hashlib.sha256(image).hexdigest())
                 self.assertEqual(row["browser_evidence"]["reference_sha256"], hashlib.sha256(reference).hexdigest())
+                self.assertEqual(row["progress_metrics"], {"pixel_difference_fraction": {
+                    "value": 0 if status == "PASS" else 1, "direction": "minimize", "min_delta": 0.001}})
                 if status == "FAIL":
                     self.assertEqual(row["code"], "VISUAL_MISMATCH")
+
+    def test_visual_localization_and_checker_bounds_bind_both_images(self):
+        reference, current = png(), png(b"rgb")
+        (self.root / "approved.png").write_bytes(reference)
+        self.binding["reference"] = "approved.png"
+        shot = attachment("gargli-screenshot", "image/png", current)
+        rect = {"x": 0, "y": 0, "width": 1, "height": 1}
+        report = {"viewport": self.receipt["viewport"], "reference_sha256": hashlib.sha256(reference).hexdigest(),
+                  "current_sha256": hashlib.sha256(current).hexdigest(), "elements": [
+                      {"label": "cart button", "reference": rect, "current": dict(rect, x=1, width=2)}]}
+
+        def observe(data):
+            att = attachment("gargli-elements", "application/json", json.dumps(data).encode())
+            return self.result([self.context, shot, att])
+
+        valid = observe(report)
+        self.assertEqual(valid["code"], "VISUAL_MISMATCH")
+        visual = valid["visual_evidence"]
+        self.assertEqual(visual["source"], "browser")
+        self.assertEqual(visual["changed_pixels"], 8)
+        self.assertEqual(visual["bbox"], {"x": 0, "y": 0, "width": 4, "height": 2})
+        self.assertEqual(visual["element_source"], "checker")
+        self.assertEqual(visual["elements"][0]["offset"], {"x": 1, "y": 0, "width": 1, "height": 0})
+        self.assertEqual(set(visual["previews"]), {"current", "reference", "diff"})
+        self.assertNotIn("visual_evidence", valid["browser_evidence"])
+        for change in ({"reference_sha256": "0"*64}, {"current_sha256": "f"*64},
+                       {"viewport": {"width": 4.0, "height": 2}}, {"elements": [{"label": "unbound"}]}):
+            with self.subTest(change=change):
+                invalid = observe({**report, **change})
+                self.assertEqual(invalid["code"], "VISUAL_MISMATCH")
+                self.assertEqual(invalid["visual_evidence"]["bbox"], visual["bbox"])
+                self.assertEqual(invalid["visual_evidence"]["elements_issue"], "INVALID_ELEMENT_OBSERVATION")
+                self.assertNotIn("elements", invalid["visual_evidence"])
+
+    def test_equal_pixels_cannot_pass_a_different_reference_encoding(self):
+        # All-black RGB rows remain zeros under Sub; the PNG file digests differ.
+        reference = png(bytes(3))
+        different_encoding = png(bytes(3), filter_type=1)
+        self.binding["reference"] = "approved.png"
+        (self.root / "approved.png").write_bytes(reference)
+        attachments = [self.context, attachment("gargli-screenshot", "image/png", different_encoding)]
+        result = self.result(attachments)
+        self.assertEqual((result["status"], result["code"]), ("FAIL", "VISUAL_MISMATCH"))
+        self.assertEqual(result["progress_metrics"]["pixel_difference_fraction"]["value"], 0)
+        with patch("gargli.adapters.ComparisonBudget", return_value=ComparisonBudget(0)):
+            result = self.result(attachments)
+        self.assertEqual((result["status"], result["code"]), ("FAIL", "VISUAL_MISMATCH"))
+        self.assertNotIn("progress_metrics", result)
+        self.assertEqual(result["browser_evidence"]["progress_metrics_issue"], "PIXEL_COMPARISON_BUDGET")
 
     def test_missing_invalid_or_wrong_dimensions_are_unverified(self):
         self.binding["reference"] = "approved.png"
@@ -159,4 +213,5 @@ class BrowserReportTests(unittest.TestCase):
                 pinned = {**matching, path: digest}
                 row = self.result(attachments, browser_hashes=pinned)
                 self.assertEqual((row["status"], row["code"]), ("UNVERIFIED", code))
+                self.assertNotIn("progress_metrics", row)
         self.assertEqual(self.result(attachments, browser_hashes={})["code"], "BROWSER_TARGET_UNAVAILABLE")

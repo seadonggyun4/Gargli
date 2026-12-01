@@ -1,12 +1,18 @@
 <p align="center">
-  <img src="docs/assets/gargli-banner.webp" width="480" alt="Gargli lunges toward its name beneath a giant shadow.">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/gargli-banner.webp">
+    <img src="docs/assets/gargli-banner.gif" width="480" alt="Gargli lunges toward its name beneath a giant shadow.">
+  </picture>
 </p>
 
 # Gargli
 
-**Your little QA gargoyle.** Gargli checks a submitted code snapshot against a checklist using the project's existing test commands. It returns the expected behavior, the observed result and the case that needs attention.
+**Your little QA gargoyle.** Gargli uses browser checks and the project's existing tests to compare what was built with what was requested. Each checklist item reports the expected behavior and the observed result.
 
-Golem development is temporarily on hold. QA development continues here in Gargli. [Golem repository](https://github.com/seadonggyun4/Golem)
+## QA priorities
+
+1. **Frontend design and requirements.** The agent turns the HTML mockup and product brief into a checklist. Check the rendered page against the design at the specified screen sizes, and exercise the interactions and states required by the brief.
+2. **Source implementation.** Run the project's existing tests on the submitted code to verify individual requirements. For example, an invalid login should return HTTP 401 without issuing a session cookie.
 
 ```text
 Agent registers checklist → Gargli runs named cases on the submitted snapshot
@@ -15,7 +21,29 @@ Agent registers checklist → Gargli runs named cases on the submitted snapshot
                                   └─ drift, uncertainty or budget reached → stop
 ```
 
-Install the MCP plugin through Styxis. Codex and Claude Code use `gargli@styxis-plugin`. For Claude Desktop Chat, choose the Gargli extension in the same guide. [Styxis installation guide](https://github.com/seadonggyun4/styxis-plugin#install)
+When a layout check fails, the active agent can see where the pixels changed, compare reference, current and difference thumbnails, and inspect measured element offsets. Repair guidance identifies the cases to protect and any regressions since the retained best. [Visual evidence](docs/qa.md#locate-a-visual-failure) · [MCP repair response](docs/mcp.md#read-a-repair-response)
+
+New checklists allow up to 12 repairs by default. Gargli retains the best submission that preserves its passing cases and improves an observed result. It can also save a broader set of passing cases and allow a targeted repair when a still-failing case regresses. Either saved target can be recovered into a new directory. [Codex Stop hook](docs/mcp.md#codex-stop-hook) · [Progress limits and recovery](docs/qa.md#continue-repairs-while-the-product-improves)
+
+Gargli 0.4.0 includes the repair policy and the optional Codex Stop hook. Enable the hook for the project where you want Codex to continue automatically. [Hook setup](docs/mcp.md#codex-stop-hook)
+
+## P6 · Three React and Tailwind builds from one HTML design
+
+On December 1, 2026, three fresh Codex sessions each received the same implementation request once. The request did not mention QA. Each session started with the same HTML design, an empty React and Tailwind project and the same 15 checks. With the project’s Gargli Stop hook enabled, Codex edited the source and resubmitted it in the same conversation.
+
+| Run | Checks passed at each submission (out of 15) | Independent final rebuild |
+| --- | --- | --- |
+| 1 | 8 → 11 → 11 → 12 → 14 → 15 | 15/15 |
+| 2 | 7 → 12 → 12 → 12 → 12 → 15 | 15/15 |
+| 3 | 3 → 8 → 10 → 12 → 12 → 14 → 14 → 14 → 15 | 15/15 |
+
+All three final builds passed four screen comparisons, eight interactions and three implementation checks in Chromium. In run 2, the pass count stayed at 12 across four submissions while the measured screen error fell. One response located a label 6.5 px below its reference and listed the 12 cases to preserve. Codex received 105 reference, current and difference thumbnails across the three sessions.
+
+The preceding experiment on this design recorded **6, 9, 6** with ordinary Codex and **15, 12, 11** with the previous Gargli. Only the updated Gargli condition was rerun here. All 21 submissions used the ordinary repair budget. Replaying the earlier 12/15 run exercised the extra repair allowed when a new case passes but another measurement regresses. [Recorded regressions](tests/test_gargli_recorded_guidance.py) · [Experiment history (Korean)](docs/gargli-product-and-transition-plan.ko.md)
+
+## Getting started
+
+Install Gargli through Styxis. In Codex, select `gargli@styxis-plugin`. For a regular chat in Claude Desktop on macOS, open the Gargli desktop extension (MCPB) and select your project configuration. [Styxis installation guide](https://github.com/seadonggyun4/styxis-plugin#install)
 
 Try the local CLI on macOS or Linux with Python 3.11 or later, from the checkout:
 
@@ -26,4 +54,4 @@ python3 -m gargli --config examples/login/gargli.json snapshot
 
 The snapshot supplies the two digests for submission. Choose an [API check](docs/qa.md#run-the-example) or a [browser interaction with an optional reference screenshot](docs/qa.md#check-a-screen-or-a-visual-reference). In a development conversation, use the three [Gargli MCP tools](docs/mcp.md) to register, submit and inspect the same checks.
 
-[한국어](README.ko.md) · [Product and transition plan](docs/gargli-product-and-transition-plan.ko.md) · [Apache License 2.0](LICENSE)
+[한국어](README.ko.md) · [Product and QA plan](docs/gargli-product-and-transition-plan.ko.md) · [Apache License 2.0](LICENSE)

@@ -1,4 +1,5 @@
 """Validate the operator configuration and fingerprint the declared inputs."""
+from contextlib import ExitStack, contextmanager, nullcontext
 import errno
 import hashlib
 import json
@@ -55,37 +56,66 @@ def strings(value, empty=False):
     return value
 
 
-def inventory(root, paths, *, selected_files=None):
-    """Hash the inventory and retain selected file hashes from the same reads."""
+@contextmanager
+def _directory(path, parent=None):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def inventory(root, paths, *, selected_files=None, copy_to=None):
+    """Hash declared inputs, optionally copying the same reads into a fresh private directory."""
     entries = {}
     total = 0
+    if copy_to is not None:
+        copy_to = Path(copy_to)
+        if copy_to.is_symlink() or not copy_to.is_dir() or any(copy_to.iterdir()):
+            raise ValueError("inventory copy needs a fresh empty directory")
 
-    def visit(path):
+    def visit(parent, relative):
         nonlocal total
-        key = path.relative_to(root).as_posix()
-        if path.name in {".git", ".golem", ".gargli"}:
+        key = relative.as_posix()
+        if relative.name in {".git", ".golem", ".gargli"}:
             raise ValueError(f"protected directory inside inventory: {key}")
-        mode = path.lstat().st_mode
         if key in entries:
             return
         if len(entries) >= 20000:
             raise ValueError("inventory exceeds 20000 entries")
+        mode = os.stat(relative.name, dir_fd=parent, follow_symlinks=False).st_mode
+        destination = copy_to / relative if copy_to is not None else None
         if stat.S_ISDIR(mode):
             entries[key] = ["directory"]
-            for child in sorted(path.iterdir()):
-                visit(child)
+            with _directory(relative.name, parent) as directory:
+                if destination is not None:
+                    destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with os.scandir(directory) as children:
+                    for child in children:
+                        visit(directory, relative / child.name)
         elif stat.S_ISREG(mode):
             h = hashlib.sha256()
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
             with os.fdopen(fd, "rb") as src:
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode):
                     raise ValueError(f"invalid file: {key}")
-                for chunk in iter(lambda: src.read(131072), b""):
-                    total += len(chunk)
-                    if total > 256 * 1024**2:
-                        raise ValueError("inventory exceeds 256 MiB")
-                    h.update(chunk)
+                if destination is not None:
+                    if st.st_mode & (stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX):
+                        raise ValueError(f"cannot copy privileged or sticky file: {key}")
+                    destination.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                with (destination.open("xb") if destination is not None else nullcontext()) as out:
+                    for chunk in iter(lambda: src.read(131072), b""):
+                        total += len(chunk)
+                        if total > 256 * 1024**2:
+                            raise ValueError("inventory exceeds 256 MiB")
+                        h.update(chunk)
+                        if out is not None:
+                            out.write(chunk)
+                    if out is not None:
+                        out.flush()
+                        os.fchmod(out.fileno(), stat.S_IMODE(st.st_mode))
+                        os.fsync(out.fileno())
             signature = h.hexdigest()
             entries[key] = ["file", stat.S_IMODE(st.st_mode), signature]
             if selected_files is not None and key in selected_files:
@@ -93,17 +123,21 @@ def inventory(root, paths, *, selected_files=None):
         else:
             raise ValueError(f"links and special files are unsupported: {key}")
 
-    for name in strings(paths):
-        relative = Path(name)
-        if relative.is_absolute() or not relative.parts or any(
-                p in {"..", ".git", ".golem", ".gargli"} for p in relative.parts):
-            raise ValueError(f"expected an explicit relative inventory path: {name}")
-        path = root
-        for part in relative.parts:
-            path /= part
-            if path.is_symlink():
-                raise ValueError(f"symlink inventory path: {name}")
-        visit(path)
+    with _directory(root) as root_fd:
+        for name in strings(paths):
+            relative = Path(name)
+            if relative.is_absolute() or not relative.parts or any(
+                    p in {"..", ".git", ".golem", ".gargli"} for p in relative.parts):
+                raise ValueError(f"expected an explicit relative inventory path: {name}")
+            if copy_to is not None and copy_to.resolve().is_relative_to(root.resolve() / relative):
+                raise ValueError("cannot copy an inventory into itself")
+            with ExitStack() as stack:
+                parent = root_fd
+                for part in relative.parts[:-1]:
+                    if stat.S_ISLNK(os.stat(part, dir_fd=parent, follow_symlinks=False).st_mode):
+                        raise ValueError(f"symlink inventory path: {name}")
+                    parent = stack.enter_context(_directory(part, parent))
+                visit(parent, relative)
     return digest(entries)
 
 
@@ -111,7 +145,12 @@ def settings(path):
     from .adapters import validate_checker
 
     config = load(path)
-    fields(config, ("task", "root", "target", "baseline", "environment", "checkers"))
+    fields(config, ("task", "root", "target", "baseline", "environment", "checkers"), ("repair",))
+    if "repair" in config:
+        from .progress import repair_policy
+        if not isinstance(config["repair"], dict):
+            raise ValueError("repair must be a policy object")
+        repair_policy(config["repair"])
     root = (Path(path).absolute().parent / word(config["root"])).resolve()
     for key in ("task", "environment"):
         word(config[key])
@@ -122,7 +161,7 @@ def settings(path):
     specs = {}
     for key, spec in config["checkers"].items():
         word(key)
-        fields(spec, ("format", "argv", "version", "target_mode"), ("timeout_seconds",))
+        fields(spec, ("format", "argv", "version", "target_mode"), ("timeout_seconds", "progress_metrics"))
         word(spec["version"])
         if spec["target_mode"] not in ("local-process", "external-service"):
             raise ValueError("unknown target_mode")

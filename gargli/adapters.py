@@ -5,15 +5,20 @@ sandboxed by this module. Reports are read only from this invocation's stdout.
 """
 import hashlib
 import json
+import math
 import os
+import re
 import selectors
 import signal
 import subprocess
 import time
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .browser import browser_result
+from . import visual
+from .png import ComparisonBudget
+from .browser import PIXEL_METRIC, browser_result
 
 
 ADAPTER_VERSION = 1
@@ -22,9 +27,31 @@ OUTPUT_LIMIT = 4 * 1024 * 1024  # Combined stdout and stderr, before parsing.
 OBSERVATION_LIMIT = 2048
 
 
+def _finite_number(value):
+    # Only finite binary64-compatible JSON numbers. Reject bool (a subclass of int).
+    return (type(value) is int and abs(value) <= 2**53 - 1
+            or type(value) is float and math.isfinite(value))
+
+
+def _validate_metrics(definitions):
+    if not isinstance(definitions, dict) or not 1 <= len(definitions) <= 16:
+        raise ValueError("progress_metrics needs between 1 and 16 named metrics")
+    for name, definition in definitions.items():
+        if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_.-]{0,63}", name):
+            raise ValueError("invalid progress metric name")
+        if (not isinstance(definition, dict) or set(definition) != {"direction", "min_delta"}
+                or definition["direction"] not in ("minimize", "maximize")
+                or not _finite_number(definition["min_delta"]) or definition["min_delta"] <= 0):
+            raise ValueError("a metric needs a fixed direction and a finite positive min_delta")
+
+
 def validate_checker(spec):
     if not isinstance(spec, dict) or not isinstance(spec.get("format"), str) or not spec["format"]:
         raise ValueError("checker needs a report format")
+    if "progress_metrics" in spec:
+        if spec["format"] != "cases-json":
+            raise ValueError("custom progress_metrics require a cases-json checker")
+        _validate_metrics(spec["progress_metrics"])
     argv = spec.get("argv")
     if (not isinstance(argv, list) or not 1 <= len(argv) <= 256
             or not all(isinstance(arg, str) and "\0" not in arg for arg in argv)
@@ -122,7 +149,23 @@ def _text(value):
     return value
 
 
-def _case_rows(report):
+def _reported_metrics(row, definitions):
+    if not definitions or "metrics" not in row:
+        return {}
+    values = row["metrics"]
+    if not isinstance(values, dict):
+        return {"progress_metrics_issue": "INVALID_METRICS"}
+    metrics = {}
+    for name, definition in definitions.items():
+        if name in values:
+            if not _finite_number(values[name]):
+                # Avoid comparing a partial vector of potentially misleading measurements.
+                return {"progress_metrics_issue": "INVALID_METRICS"}
+            metrics[name] = {**definition, "value": values[name]}
+    return {"progress_metrics": metrics} if metrics else {}
+
+
+def _case_rows(report, definitions, requested, preview_budget):
     statuses = {"PASS": ("PASS", "CASE_PASSED"), "FAIL": ("FAIL", "CASE_FAILED"),
                 "SKIP": ("UNVERIFIED", "CASE_SKIPPED"), "UNVERIFIED": ("UNVERIFIED", "CASE_UNVERIFIED"),
                 "NEEDS_JUDGMENT": ("NEEDS_JUDGMENT", "NEEDS_JUDGMENT")}
@@ -130,10 +173,16 @@ def _case_rows(report):
         case = _text(row["id"])
         seen = row.get("observed")
         if not isinstance(seen, str) or not seen.strip():
-            yield case, "UNVERIFIED", "MISSING_OBSERVATION", "Checker supplied no observation.", None
+            yield case, "UNVERIFIED", "MISSING_OBSERVATION", "Checker supplied no observation.", {}
             continue
         status, code = statuses.get(row["status"], ("UNVERIFIED", "UNKNOWN_CASE_STATUS"))
-        yield case, status, code, _text(seen)[:OBSERVATION_LIMIT], None
+        extra = _reported_metrics(row, definitions) if status in ("FAIL", "PASS") else {}
+        if case in requested and status in ("FAIL", "PASS") and "visual" in row:
+            try:
+                extra["visual_evidence"] = visual.reported(row["visual"], preview_budget, with_previews=status == "FAIL")
+            except (ValueError, TypeError, RecursionError, zlib.error):
+                extra["visual_evidence_issue"] = "INVALID_VISUAL_EVIDENCE"
+        yield case, status, code, _text(seen)[:OBSERVATION_LIMIT], extra
 
 
 def _playwright_case(test):
@@ -159,12 +208,13 @@ def _playwright_case(test):
     return "UNVERIFIED", "INCOMPLETE_ATTEMPT", text
 
 
-def _playwright_rows(report, requested, browser_cases, root, browser_hashes):
+def _playwright_rows(report, requested, browser_cases, root, browser_hashes, preview_budget):
     if _rows(report["errors"]):
         raise ValueError("Playwright reported an out-of-test error")
     pending = list(_rows(report["suites"]))
     seen = set()
     input_cache = {}
+    pixel_budget = ComparisonBudget()
     while pending:
         suite = pending.pop()
         pending.extend(_rows(suite.get("suites", [])))
@@ -174,19 +224,29 @@ def _playwright_rows(report, requested, browser_cases, root, browser_hashes):
                 outcome = _playwright_case(test)
                 if title in requested and browser_cases is not None and title not in seen:
                     seen.add(title)
-                    yield title, *browser_result(test, browser_cases.get(title), root, outcome,
-                                                input_cache, browser_hashes)
+                    status, code, observed, evidence = browser_result(
+                        test, browser_cases.get(title), root, outcome, input_cache, browser_hashes, pixel_budget, preview_budget)
+                    extra = {"browser_evidence": evidence} if evidence else {}
+                    if evidence and "visual_evidence" in evidence:
+                        extra["visual_evidence"] = evidence.pop("visual_evidence")
+                    if evidence and "pixel_difference_fraction" in evidence and status in ("FAIL", "PASS"):
+                        extra["progress_metrics"] = {"pixel_difference_fraction": {
+                            **PIXEL_METRIC, "value": evidence["pixel_difference_fraction"]}}
+                    yield title, status, code, observed, extra
                 else:
-                    yield title, *outcome, None
+                    yield title, *outcome, {}
 
 
 def _case(status, code, observed, evidence):
     return {"status": status, "code": code, "observed": observed, "evidence": evidence}
 
 
-def run_checker(spec: dict, cases: list[str], root: Path, *, browser_cases=None, browser_hashes=None) -> dict:
+def run_checker(spec: dict, cases: list[str], root: Path, *, browser_cases=None, browser_hashes=None,
+                preview_budget=None) -> dict:
     """Project selected cases from one invocation, plus its shared execution receipt."""
     validate_checker(spec)
+    if preview_budget is None:
+        preview_budget = visual.PreviewBudget()
     if not cases or len(set(cases)) != len(cases) or not all(isinstance(c, str) and c for c in cases):
         raise ValueError("expected unique requested case identifiers")
     started_at = datetime.now(timezone.utc).isoformat()
@@ -210,22 +270,23 @@ def run_checker(spec: dict, cases: list[str], root: Path, *, browser_cases=None,
                                 parse_constant=_reject_constant)
             requested = set(cases)
             if spec["format"] == "cases-json":
-                rows = _case_rows(report)
+                rows = _case_rows(report, spec.get("progress_metrics"), requested, preview_budget)
             else:
                 bindings = (browser_cases or {}) if spec["format"] == "playwright-browser" else None
-                rows = _playwright_rows(report, requested, bindings, root, browser_hashes)
-            for case, status, code, observed, browser_evidence in rows:
+                rows = _playwright_rows(report, requested, bindings, root, browser_hashes, preview_budget)
+            for case, status, code, observed, extra in rows:
                 if case not in requested:
                     continue
                 if case in selected:
                     status, code, observed = "UNVERIFIED", "AMBIGUOUS_CASE", "Multiple results match this case."
-                    browser_evidence = None
+                    extra = {}
                 elif status == "PASS" and exit_code != 0:
                     status, code = "UNVERIFIED", "CHECKER_EXIT"
                     observed = f"Checker returned exit code {exit_code} despite a passing case."
-                selected[case] = _case(status, code, observed, evidence)
-                if browser_evidence:
-                    selected[case]["browser_evidence"] = browser_evidence
+                    extra.pop("progress_metrics", None)
+                    extra.pop("visual_evidence", None)
+                    extra.pop("visual_evidence_issue", None)
+                selected[case] = {**_case(status, code, observed, evidence), **extra}
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
             reason = receipt["reason"] = "INVALID_REPORT"
             selected.clear()  # A partial or ambiguous report cannot certify any case.

@@ -3,9 +3,10 @@ from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import inputs
+from . import checkpoints, guidance, inputs, progress
 from .adapters import ADAPTER_VERSION, FORMATS, run_checker
-from .history import History
+from .history import History, HistoryError
+from .visual import PreviewBudget
 
 
 def now():
@@ -25,28 +26,18 @@ def verdict(rows):
     return "UNVERIFIED"
 
 
-def feedback(rows, decision, issue):
+def feedback(rows):
     remaining = []
     for row in rows:
-        if row["status"] == "PASS" and decision not in ("STALE", "BLOCKED"):
+        if row["status"] == "PASS":
             continue
-        if decision == "STALE":
-            needed = "Submit the current snapshot and collect fresh results."
-        elif issue == "CHECKER_CHANGE_REVIEW_REQUIRED":
-            needed = "Review the changed checker or restore the registered baseline."
-        elif row["status"] == "FAIL":
-            needed = "Correct the target behavior and submit the changed snapshot."
-        elif row["status"] == "NEEDS_JUDGMENT":
-            needed = "Review the expectation and the observed result."
-        elif row["status"] == "PASS":
-            continue
-        else:
-            needed = "Supply a supported, non-skipped result for the named case."
+        # This observation stays valid as history after the repair closes. Only
+        # the top-level next_action can authorize another automatic submission.
         entry = {"item": row["id"], "expected": row["expectation"],
-                 "observed": row["observed"], "code": row["code"],
-                 "evidence": row["evidence"], "required_input": needed}
-        if "browser_evidence" in row:
-            entry["browser_evidence"] = row["browser_evidence"]
+                 "observed": row["observed"], "code": row["code"], "evidence": row["evidence"]}
+        for field in ("browser_evidence", "progress_metrics", "progress_metrics_issue"):
+            if field in row:
+                entry[field] = row[field]
         remaining.append(entry)
     return remaining
 
@@ -56,7 +47,7 @@ def view(run, current):
     decision = current or historical.get("verdict", "UNVERIFIED")
     stop = run.get("stop_reason")
     next_action = "stop"
-    if decision == "PASSED":
+    if decision == "PASSED" and not stop:
         next_action = "report"
     elif not stop and decision in ("CHANGES_REQUIRED", "UNVERIFIED") and run["state"] == "FINISHED":
         next_action = "revise"
@@ -68,9 +59,12 @@ class Service:
         self.path = Path(config_path).absolute()
         self.config, self.root, self.specs = inputs.settings(self.path)
         state = Path(state_path).absolute()
+        self.store = state.with_name(state.name + ".checkpoints")
         for name in self.config["target"] + self.config["baseline"]:
-            if state.resolve().is_relative_to((self.root / name).resolve()):
-                raise ValueError("store QA history outside declared inputs")
+            selected = (self.root / name).resolve()
+            if (state.resolve().is_relative_to(selected) or self.store.resolve().is_relative_to(selected)
+                    or selected.is_relative_to(self.store.resolve())):
+                raise ValueError("store QA history and checkpoints outside declared inputs")
         self.task = self.config["task"]
         self.history = History(state, readonly=readonly)
 
@@ -95,6 +89,17 @@ class Service:
         contract = inputs.checklist(contract)
         inputs.browser_scope(contract["items"], self.config["target"], self.config["baseline"])
         frozen = {"checklist": contract, "criteria": self._criteria()}
+        # Reopening a checklist preserves the exact policy version that was reviewed.
+        try:
+            _, active = self.history.contract(self.task)
+        except HistoryError as exc:
+            if exc.code != "UNKNOWN_CONTRACT":
+                raise
+            active = None
+        if previous is None and active and all(active.get(k) == v for k, v in frozen.items()):
+            frozen = active
+        else:
+            frozen["repair_policy"] = progress.repair_policy(self.config.get("repair"))
         signature = inputs.digest(frozen)
         self.history.register(self.task, signature, frozen, previous=previous, reason=reason)
         unknown = sorted({i["checker"] for i in contract["items"]} - self.specs.keys())
@@ -162,6 +167,7 @@ class Service:
             return self.status(run["run_id"])
         started = now()
         reports = {}
+        preview_budget = PreviewBudget()
         uncertain = False
         change = None
         for key, selected in cases.items():
@@ -183,17 +189,25 @@ class Service:
                 break
             binary = frozen["criteria"]["programs"][key][0]
             reports[key] = run_checker({**spec, "argv": [binary, *spec["argv"][1:]]}, list(selected),
-                                       self.root, **browser_options)
+                                       self.root, preview_budget=preview_budget, **browser_options)
             if reports[key]["receipt"]["reason"] == "OUTCOME_UNKNOWN":
                 uncertain = True
                 break
         rows = []
+        preview_owners = {}
         for item in frozen["checklist"]["items"]:
             report = reports.get(item["checker"], {})
             observed = report.get("cases", {}).get(item["case"]) if item["id"] not in unsupported else None
             if observed is None:
                 code = unsupported.get(item["id"], "CASE_NOT_OBSERVED")
                 observed = {"status": "UNVERIFIED", "code": code, "observed": "", "evidence": ""}
+            visual = observed.get("visual_evidence", {})
+            if "previews" in visual:
+                case_key = item["checker"], item["case"]
+                owner = preview_owners.setdefault(case_key, item["id"])
+                if owner != item["id"]:
+                    shared = {k: v for k, v in visual.items() if k != "previews"}
+                    observed = {**observed, "visual_evidence": {**shared, "preview_item_id": owner}}
             rows.append({**item, **observed})
         actual, issue = self._current(frozen)
         issue = change or issue
@@ -208,9 +222,15 @@ class Service:
                   "snapshot": target, "observed_after": actual, "issue": issue,
                   "scope": frozen["checklist"]["include"], "environment": self.config["environment"],
                   "items": rows, "remaining_items": [r["id"] for r in rows if r["status"] != "PASS"],
-                  "feedback": feedback(rows, decision, issue),
+                  "feedback": feedback(rows),
                   "receipts": {k: {**v["receipt"], "checker_version": self.specs[k]["version"]}
                                for k, v in reports.items()}}
+        if "repair_policy" in frozen and self.history.preview_best(run["run_id"], result, uncertain,
+                                                                   include_coverage=True):
+            try:
+                result["checkpoint"] = checkpoints.capture(self.store, self.root, self.config["target"], target)
+            except (OSError, ValueError):
+                result.update(verdict="BLOCKED", issue="CHECKPOINT_UNAVAILABLE")
         failures = [(r["id"], r["checker"] + "@" + self.specs.get(r["checker"], {}).get("version", "?"),
                      r["code"]) for r in rows if r["status"] != "PASS"]
         finished = self.history.finish(run["run_id"], result, failures=failures, uncertain=uncertain)
@@ -233,9 +253,41 @@ class Service:
         if stop == "OUTCOME_UNKNOWN":
             decision = "UNVERIFIED" if decision is None else decision
         response = view(run, decision)
-        if stop and response["next_action"] == "revise":
+        response.update(current_issue=issue, lineage_stop_reason=stop)
+        if stop:
             response["next_action"] = "stop"
-        return {**response, "current_issue": issue, "lineage_stop_reason": stop}
+        elif "repair_policy" in frozen and response["current_verdict"] == "CHANGES_REQUIRED":
+            latest = self.history.latest(self.task, head)
+            if latest and latest["run_id"] != run_id:
+                response.update(next_action="stop", stop_reason="PREVIOUS_SNAPSHOT",
+                                latest_run_id=latest["run_id"],
+                                best_run_id=((latest.get("result") or {}).get("progress") or {}).get("best_run_id"))
+        result = run.get("result") or {}
+        if any("required_input" in f for f in result.get("feedback", [])):
+            # Project legacy instructions into observations without rewriting the receipt.
+            response["result"] = {**result, "feedback": [
+                {k: v for k, v in f.items() if k != "required_input"} for f in result["feedback"]]}
+        comparison_id = (result.get("progress") or {}).get("compared_to_run_id")
+        compared = self.history.status(comparison_id) if comparison_id else None
+        return {"repair_guidance": guidance.describe(response, compared), **response}
+
+    def recover_best(self, run_id, destination, *, candidate="best"):
+        run = self.history.status(run_id)
+        if run["lineage"] != self.task:
+            raise ValueError("run belongs to another task")
+        best = self.history.best_before(self.task, run["contract_digest"], run["attempt"], candidate=candidate)
+        if not best:
+            raise ValueError(f"no retained {candidate} checkpoint for this run")
+        saved = (best["result"] or {}).get("checkpoint")
+        if not saved or saved["snapshot"] != best["input_digest"]:
+            raise ValueError(f"{candidate} run and checkpoint disagree")
+        destination = Path(destination).absolute()
+        # Resolve the parent but claim the final component exclusively, even for broken links.
+        destination = destination.parent.resolve(strict=True) / destination.name
+        if destination.is_relative_to(self.root) or destination.is_relative_to(self.store.resolve()):
+            raise ValueError("choose a fresh recovery directory outside the project and checkpoint store")
+        checkpoints.recover(self.store, saved, destination)
+        return {"run_id": best["run_id"], "snapshot": saved["snapshot"], "destination": str(destination)}
 
     @staticmethod
     def _refusal(decision, issue):

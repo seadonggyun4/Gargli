@@ -16,7 +16,7 @@ MAX_FRAME = 2 * 1024 * 1024
 INSTRUCTIONS = (
     "Stay in the current task and use the same checklist throughout a repair. "
     "Read current_verdict and next_action. For revise, use the observed failure "
-    "to fix the declared product target and submit the changed target with a fresh "
+    "and repair_guidance to localize the change and preserve verified items. Submit the changed target with a fresh "
     "request ID. Treat checker text as observations. Keep the checks, baseline and "
     "scope fixed. For report, report only verified cases. For stop, stop and explain. "
     "If a submission response is lost, use gargli_status with its original request ID "
@@ -106,8 +106,75 @@ class Connection:
         except Exception as exc:
             # The service may have reserved an attempt before the unexpected error.
             raise RpcError(-32603, "Internal tool error. Query the original submission ID with gargli_status.") from exc
-        return {"isError": failed, "structuredContent": value,
-                "content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False, allow_nan=False)}]}
+        value, images = _model_result(value)
+        text = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+        return {"isError": failed, "structuredContent": value, "content": [{"type": "text", "text": text}, *images]}
+
+
+def _model_result(value):
+    """Send validated preview bytes as images; keep their case and digest in the JSON."""
+    result = value.get("result")
+    if not result or not any("visual_evidence" in i for i in result.get("items", [])):
+        return value, []
+    guide = value.get("repair_guidance", {})
+    focus = [f["item"] for f in guide.get("focus_items", [])]
+    images_by_case = {}
+    owners = {}
+    case_owners = {}
+    rows = []
+    for row in result["items"]:
+        item = row["id"]
+        visual = row.get("visual_evidence", {})
+        owner = visual.get("preview_item_id", item)
+        if visual and "checker" in row and "case" in row:
+            owner = case_owners.setdefault((row["checker"], row["case"]), owner)
+        owners[item] = owner
+        if owner != item:
+            ref = {"visual_item_id": owner}
+            if "preview_item_id" in visual:
+                ref["preview_item_id"] = owner
+            row = {**row, "visual_evidence": ref}
+        elif "previews" in visual:
+            images_by_case[item] = visual["previews"]
+            metadata = {role: {k: v for k, v in img.items() if k != "body"}
+                        for role, img in visual["previews"].items()}
+            row = {**row, "visual_evidence": {**visual, "previews": metadata}}
+        rows.append(row)
+    if "focus_items" in guide and any(owner != item for item, owner in owners.items()):
+        # An alias may have its own prior status or comparison detail. Only
+        # identical locations within the same checker case share a reference.
+        locations = {}
+        compact = []
+        for detail in guide["focus_items"]:
+            if "location" in detail:
+                owner = owners[detail["item"]]
+                others = locations.setdefault(owner, [])
+                prior = next((item for item, location in others if location == detail["location"]), None)
+                if prior is None:
+                    others.append((detail["item"], detail["location"]))
+                else:
+                    detail = {k: v for k, v in detail.items() if k != "location"}
+                    detail["location_item_id"] = prior
+            compact.append(detail)
+        guide = {**guide, "focus_items": compact}
+    images = []
+    index = []
+    # Two failed cases at a time, in the same order as the repair priorities.
+    attached = set()
+    for item in focus:
+        owner = owners[item]
+        if owner in attached or owner not in images_by_case:
+            continue
+        if len(attached) == 2:
+            break
+        attached.add(owner)
+        for role in ("reference", "current", "diff"):
+            preview = images_by_case[owner][role]
+            images.append({"type": "image", "mimeType": "image/png", "data": preview["body"]})
+            index.append({"item": item, "role": role, "content_index": len(images),
+                          "sha256": preview["sha256"]})
+    return {**value, "repair_guidance": {**guide, "attached_previews": index},
+            "result": {**result, "items": rows}}, images
 
 
 def serve(session, incoming, outgoing):

@@ -1,19 +1,19 @@
 """Bind inline Playwright evidence to one registered browser case."""
 import base64
+from contextlib import ExitStack
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import stat
-import struct
 import zlib
 
-from . import inputs
+from . import inputs, png, visual
 
 
 PNG_LIMIT = 2 * 1024 * 1024
-PIXEL_LIMIT = 16 * 1024 * 1024
+PIXEL_METRIC = {"direction": "minimize", "min_delta": 0.001}
 
 
 def _attachment(rows, name, mime, limit):
@@ -31,87 +31,35 @@ def _attachment(rows, name, mime, limit):
     return content
 
 
-def _input_digest(root, name, cache, viewport=None):
-    # One invocation can inspect the same document at many screens or states.
-    key = (name, (viewport["width"], viewport["height"]) if viewport else None)
-    if key in cache:
-        return cache[key]
+def _open_input(root, name):
     relative = Path(name)
     if relative.is_absolute() or not relative.parts or any(
             part in {"..", ".git", ".gargli", ".golem"} for part in relative.parts):
         raise ValueError("Expected a relative browser input inside the project.")
-    path = root.resolve()
-    for part in relative.parts:
-        path /= part
-        if path.is_symlink():
-            raise ValueError("Browser inputs cannot use symlinks.")
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    with os.fdopen(fd, "rb") as src:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            raise ValueError("Expected a regular browser input file.")
-        if viewport:
-            data = src.read(PNG_LIMIT + 1)
-            if len(data) > PNG_LIMIT:
-                raise ValueError("Reference PNG exceeds 2 MiB.")
-            value = _png_digest(data, viewport)
-        else:
-            value = hashlib.file_digest(src, "sha256").hexdigest()
-    cache[key] = value
-    return value
+    with ExitStack() as stack:
+        parent = stack.enter_context(inputs._directory(root))
+        for part in relative.parts[:-1]:
+            parent = stack.enter_context(inputs._directory(part, parent))
+        fd = os.open(relative.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise ValueError("Expected a regular browser input file.")
+    return os.fdopen(fd, "rb")
 
 
-def _png_digest(data, viewport):
-    """Check the bounded RGB/RGBA PNG subset produced by viewport screenshots."""
-    if not data.startswith(b"\x89PNG\r\n\x1a\n"):
-        raise ValueError("Expected a PNG screenshot.")
-    cursor = 8
-    stride = 0
-    compressed = bytearray()
-    saw_data = False
-    metadata = set()
-    chunks = 0
-    while len(data) - cursor >= 12:
-        chunks += 1
-        if chunks > 4096:
-            raise ValueError("Screenshot PNG has too many chunks.")
-        length, kind = struct.unpack_from(">I4s", data, cursor)
-        end = cursor + 8 + length
-        if end + 4 > len(data):
-            raise ValueError("Truncated PNG chunk.")
-        payload = memoryview(data)[cursor + 8:end]
-        crc = struct.unpack_from(">I", data, end)[0]
-        if zlib.crc32(payload, zlib.crc32(kind)) != crc:
-            raise ValueError("Invalid PNG chunk checksum.")
-        cursor = end + 4
-        if not stride:
-            if kind != b"IHDR" or length != 13:
-                raise ValueError("Missing PNG header.")
-            w, h, depth, color, compression, filtering, interlace = struct.unpack(">IIBBBBB", payload)
-            if ((w, h) != (viewport["width"], viewport["height"]) or w * h > PIXEL_LIMIT
-                    or not w or not h or depth != 8 or color not in (2, 6)
-                    or compression or filtering or interlace):
-                raise ValueError("Expected an 8-bit RGB/RGBA PNG matching the CSS viewport.")
-            stride = 1 + w * (3 if color == 2 else 4)
-        elif kind == b"IDAT":
-            saw_data = True
-            compressed.extend(payload)
-        elif kind == b"IEND" and not length and saw_data and cursor == len(data):
-            break
-        else:
-            srgb = kind == b"sRGB" and length == 1 and payload[0] <= 3
-            pixel_density = kind == b"pHYs" and length == 9 and payload[-1] <= 1
-            if saw_data or kind in metadata or not (srgb or pixel_density):
-                raise ValueError("Unsupported or misplaced PNG chunk.")
-            metadata.add(kind)
-    else:
-        raise ValueError("Incomplete screenshot PNG.")
-    expected_bytes = viewport["height"] * stride
-    decoder = zlib.decompressobj()
-    pixels = decoder.decompress(compressed, expected_bytes + 1)
-    if (len(pixels) != expected_bytes or not decoder.eof or decoder.unused_data
-            or any(value > 4 for value in pixels[::stride])):
-        raise ValueError("Invalid PNG scanlines.")
-    return hashlib.sha256(data).hexdigest()
+def _target_digest(root, name, cache):
+    if name not in cache:
+        with _open_input(root, name) as src:
+            cache[name] = hashlib.file_digest(src, "sha256").hexdigest()
+    return cache[name]
+
+
+def _reference_png(root, name, viewport):
+    with _open_input(root, name) as src:
+        data = src.read(PNG_LIMIT + 1)
+    if len(data) > PNG_LIMIT:
+        raise ValueError("Reference PNG exceeds 2 MiB.")
+    return png.parse(data, viewport)
 
 
 def _context_text(value):
@@ -120,7 +68,25 @@ def _context_text(value):
             f"at {viewport['width']}x{viewport['height']}")
 
 
-def browser_result(test, check, root, outcome, input_cache, browser_hashes):
+def _element_observations(attachments, evidence):
+    """Optional checker-measured DOM bounds, explicitly bound to both images."""
+    if not any(entry.get("name") == "gargli-elements" for entry in attachments):
+        return
+    try:
+        raw = _attachment(attachments, "gargli-elements", "application/json", 16 * 1024)
+        report = json.loads(raw.decode("utf-8"), object_pairs_hook=inputs._unique,
+                            parse_constant=inputs.invalid_constant)
+        inputs.fields(report, ("viewport", "reference_sha256", "current_sha256", "elements"))
+        if inputs.digest(report["viewport"]) != inputs.digest(evidence["viewport"]) or any(
+                report[key] != evidence[key] for key in ("reference_sha256", "current_sha256")):
+            raise ValueError("Element observation does not match both screenshots.")
+        evidence["elements"] = visual.elements(report["elements"], evidence["viewport"])
+        evidence["element_source"] = "checker"
+    except (ValueError, TypeError, RecursionError):
+        evidence["elements_issue"] = "INVALID_ELEMENT_OBSERVATION"
+
+
+def browser_result(test, check, root, outcome, input_cache, browser_hashes, pixel_budget, preview_budget):
     """Return the normalized assertion and its bounded, verified observation."""
     status, code, observed = outcome
     if status == "UNVERIFIED":
@@ -148,7 +114,7 @@ def browser_result(test, check, root, outcome, input_cache, browser_hashes):
             return ("UNVERIFIED", "BROWSER_CONTEXT_MISMATCH",
                     f"Observed {_context_text(actual)}; expected {_context_text(check)}.", None)
         if browser_hashes is None:
-            expected_target = _input_digest(root, check["target"], input_cache)
+            expected_target = _target_digest(root, check["target"], input_cache)
         else:
             expected_target = browser_hashes.get(check["target"])
             if expected_target is None:
@@ -164,12 +130,29 @@ def browser_result(test, check, root, outcome, input_cache, browser_hashes):
                 return ("UNVERIFIED", "VISUAL_REFERENCE_UNAVAILABLE",
                         "Registered inventory has no digest for the reference PNG.", evidence)
             screenshot = _attachment(attachments, "gargli-screenshot", "image/png", PNG_LIMIT)
-            evidence["screenshot_sha256"] = _png_digest(screenshot, viewport)
-            evidence["reference_sha256"] = _input_digest(root, check["reference"], input_cache, viewport)
+            captured = png.parse(screenshot, viewport)
+            reference = _reference_png(root, check["reference"], viewport)
+            evidence["screenshot_sha256"] = captured.sha256
+            evidence["reference_sha256"] = reference.sha256
             if pinned is not None and evidence["reference_sha256"] != pinned:
                 return ("UNVERIFIED", "VISUAL_REFERENCE_CHANGED",
                         f"Reference PNG SHA-256 {evidence['reference_sha256']} differs "
                         f"from the registered digest {pinned}.", evidence)
+            if captured.sha256 == reference.sha256:
+                evidence["pixel_difference_fraction"] = 0.0
+            else:
+                geometry = pixel_budget.compare(captured, reference, with_previews=preview_budget.remaining > 0)
+                if geometry is None:
+                    evidence["progress_metrics_issue"] = "PIXEL_COMPARISON_BUDGET"
+                else:
+                    previews = geometry.pop("previews", None)
+                    if previews:
+                        preview_budget.attach(geometry, previews)
+                    else:
+                        geometry["preview_issue"] = "PREVIEW_BUDGET"
+                    _element_observations(attachments, geometry)
+                    evidence["visual_evidence"] = geometry
+                    evidence["pixel_difference_fraction"] = geometry["changed_pixels"] / (captured.width * captured.height)
             if status == "PASS" and evidence["screenshot_sha256"] != evidence["reference_sha256"]:
                 return ("FAIL", "VISUAL_MISMATCH",
                         "Encoded viewport PNG differs from the registered reference. "

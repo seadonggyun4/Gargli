@@ -40,7 +40,8 @@ TOOLS = [
         "name": "gargli_submit",
         "description": "Run the registered checks on the exact contract and snapshot. Give each "
                        "changed submission a fresh request_id. Follow next_action: on revise, use "
-                       "item feedback to fix the product, call gargli_status with no arguments "
+                       "repair_guidance.focus_items, measured location, and attached comparisons to fix the product. "
+                       "Keep repair_guidance.protect_items passing and the criteria fixed. Call gargli_status with no arguments "
                        "for its fresh snapshot and submit again in this conversation. On stop, "
                        "report the blocker. On report, verify current status and summarize.",
         "inputSchema": _object({"contract": _DIGEST, "snapshot": _DIGEST, "request_id": _TEXT},

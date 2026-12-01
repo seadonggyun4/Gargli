@@ -60,7 +60,7 @@ def check_artifacts(repo, dist, wheel_dir):
                     if archive.extractfile(entry).read() != (repo / relative).read_bytes():
                         raise ValueError(f"source archive example has different bytes: {relative}")
     required = {"LICENSE", "NOTICE", "pyproject.toml", "setup.cfg", "README.md", "README.ko.md",
-                "docs/qa.md", "docs/mcp.md"}
+                "docs/qa.md", "docs/mcp.md", "docs/progress-aware-repair.ko.md"}
     if not (pure_modules | sample_files | required) <= source_files:
         raise ValueError("source distribution is missing package, notices, guides or examples")
     return wheel, sdist
@@ -102,6 +102,17 @@ def smoke(repo, dist, wheel_dir):
         status = cli("status", result["run_id"])
         if status["current_verdict"] != "PASSED" or status["state"] != "FINISHED":
             raise ValueError(f"installed CLI did not pass the example: {status}")
+        hook = [binaries / "gargli-codex-hook", "--config", project / "gargli.json",
+                "--contract", registered["contract"]]
+        event = {"hook_event_name": "Stop", "session_id": "installed-package", "cwd": str(project)}
+        observed = json.loads(subprocess.check_output(hook, input=json.dumps(event), cwd=directory,
+                                                     env=env, text=True, timeout=15))
+        if "2/2" not in observed.get("systemMessage", "") or "decision" in observed:
+            raise ValueError("installed Stop hook failed to recognize the current pass")
+        recovery = directory / "recovered"
+        cli("recover-best", result["run_id"], recovery)
+        if (recovery / "product/login.py").read_bytes() != (project / "product/login.py").read_bytes():
+            raise ValueError("installed CLI did not recover the inspected product")
         # Use a distinct target fingerprint. An identical CLI submission would be
         # deduplicated and would not exercise a fresh checker dispatch over MCP.
         with (project / "product/login.py").open("a", encoding="utf-8") as product:
@@ -110,7 +121,7 @@ def smoke(repo, dist, wheel_dir):
         mcp_run = mcp_smoke(binaries, env, project, directory, new_target)
         if mcp_run == status["run_id"] or cli("status", mcp_run)["current_verdict"] != "PASSED":
             raise ValueError("CLI could not inspect the new MCP run")
-        print(f"{wheel.name}: CLI and MCP passed ({status['run_id']}, {mcp_run})")
+        print(f"{wheel.name}: CLI, MCP, Stop hook and recovery passed ({status['run_id']}, {mcp_run})")
 
 
 def mcp_smoke(binaries, env, project, directory, target):
