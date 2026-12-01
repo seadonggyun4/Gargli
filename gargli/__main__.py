@@ -19,6 +19,15 @@ def main(argv=None):
             cmd.add_argument("--previous", required=True)
             cmd.add_argument("--reason", required=True, help="operator's scope or checker change")
     commands.add_parser("snapshot")
+    commands.add_parser("time-budget", help="inspect the task's reserved seconds, next plan and change history")
+    change = commands.add_parser("set-time-budget", help="record an operator-reviewed absolute time limit")
+    change.add_argument("--contract", required=True)
+    change.add_argument("--expect-limit", required=True, type=int)
+    change.add_argument("--expect-used", required=True, type=int)
+    change.add_argument("--expect-revision", required=True, type=int)
+    change.add_argument("--limit", required=True, type=int)
+    change.add_argument("--change-id", required=True)
+    change.add_argument("--reason", required=True)
     submit = commands.add_parser("submit")
     for arg in ("contract", "snapshot", "request"):
         submit.add_argument("--" + arg, required=True)
@@ -32,8 +41,10 @@ def main(argv=None):
     recovery.add_argument("destination", type=Path)
     args = parser.parse_args(argv)
     try:
-        service = Service(args.config, args.state or args.config.parent / ".gargli" / "history.db",
-                          readonly=args.action in ("snapshot", "status", "recover-best"))
+        state = args.state or args.config.parent / ".gargli" / "history.db"
+        if args.action == "set-time-budget" and not state.is_file():
+            raise ValueError("select an existing registered task history")
+        service = Service(args.config, state, readonly=args.action in ("snapshot", "status", "recover-best", "time-budget"))
         if args.action in ("register", "revise"):
             result = service.register(load(args.checklist), previous=getattr(args, "previous", None),
                                       reason=getattr(args, "reason", None))
@@ -43,10 +54,21 @@ def main(argv=None):
             result = service.recover_best(args.run_id, args.destination, candidate=args.candidate)
         elif args.action == "snapshot":
             result = service.snapshot()
+        elif args.action == "time-budget":
+            snapshot = service.snapshot(include_budget_history=True)
+            result = {**snapshot["time_budget"], "issue": snapshot["issue"]}
+        elif args.action == "set-time-budget":
+            result = service.history.set_time_budget(
+                service.task, contract=args.contract, expected_limit=args.expect_limit,
+                expected_used=args.expect_used, expected_revision=args.expect_revision,
+                new_limit=args.limit, change_id=args.change_id, reason=args.reason)
         else:
             result = service.status(args.run_id or service.history.request_run(service.task, args.request_id))
     except (ValueError, OSError, sqlite3.Error) as exc:
-        print(json.dumps({"error": getattr(exc, "code", type(exc).__name__), "detail": str(exc), "next_action": "stop"}))
+        error = {"error": getattr(exc, "code", type(exc).__name__), "detail": str(exc), "next_action": "stop"}
+        if error["error"] == "TIME_BUDGET" and getattr(exc, "details", None):
+            error["time_budget"] = exc.details
+        print(json.dumps(error))
         return 2
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return int(result.get("current_verdict", "PASSED") != "PASSED" or bool(result.get("issue")))

@@ -35,6 +35,8 @@ def _blocking_reason(result, expected_ids, uncertain):
         return "STALE"
     if result.get("issue") == "CHECKER_CHANGE_REVIEW_REQUIRED":
         return "CHECKER_CHANGE_REVIEW_REQUIRED"
+    if result.get("issue") == "CHECKER_REVIEW_REQUIRED":
+        return "CHECKER_REVIEW_REQUIRED"
     items = result["items"]
     if not expected_ids:
         return "NO_CHECKS"

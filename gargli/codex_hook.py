@@ -17,6 +17,11 @@ def _notice(message):
     return {"systemMessage": "Gargli: " + message}
 
 
+def _time_budget_notice(budget):
+    return _notice(f"QA stopped (TIME_BUDGET). A fresh submission needs {budget['required_seconds']} "
+                   f"reserved seconds and {budget['remaining_seconds']} remain. Report the blocker to the operator.")
+
+
 def _claim(service, contract, run_id, category, session):
     """Only one continuation per contract/run/category, even across turns and sessions."""
     directory = service.history.path.parent / "codex-stop"
@@ -80,11 +85,15 @@ def stop_response(event, config_path, contract):
         status = service.status(run_id)
         # An unresolved submission or terminal stop stays terminal after file edits.
         cause = status["lineage_stop_reason"] or status["stop_reason"]
+        if cause == "TIME_BUDGET" and status["time_budget"]["required_seconds"] is not None:
+            return _time_budget_notice(status["time_budget"])
         if cause or status["state"] != "FINISHED":
             code = cause if isinstance(cause, str) and re.fullmatch(r"[A-Z_]{1,64}", cause) else "UNRESOLVED"
             return _notice(f"QA stopped ({code}). Report the blocker. Do not replay the submission.")
         if status["next_action"] == "report" and status["current_verdict"] == "PASSED":
             return _notice(f"Verified {limit}/{limit} registered QA items on the current snapshot.")
+        if status["time_budget"]["shortfall_seconds"]:
+            return _time_budget_notice(status["time_budget"])
         if status["current_issue"] == "TARGET_CHANGED" and status["remaining_revisions"] > 0:
             category = "submit"
             reason = "The product has changed since the last QA run."
@@ -96,11 +105,15 @@ def stop_response(event, config_path, contract):
         else:
             return _notice("QA cannot continue automatically. Inspect its current status and report the blocker.")
     else:
-        if service.history.lineage_stop(service.task):
-            return _notice("The QA lineage has an unresolved stop. Inspect its status before proceeding.")
         snapshot = service.snapshot()
         if snapshot["contract"] != contract or snapshot["issue"] or not snapshot["snapshot"]:
             return _notice("The selected QA contract or target is unavailable for submission.")
+        budget = snapshot["time_budget"]
+        cause = snapshot["lineage_stop_reason"]
+        if cause == "TIME_BUDGET" or (not cause and budget["shortfall_seconds"]):
+            return _time_budget_notice(budget)
+        if cause:
+            return _notice("The QA lineage has an unresolved stop. Inspect its status before proceeding.")
         category = "submit"
         reason = f"The implementation has no QA run for its {limit} registered items."
 

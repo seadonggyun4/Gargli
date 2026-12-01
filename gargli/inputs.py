@@ -161,8 +161,15 @@ def settings(path):
     specs = {}
     for key, spec in config["checkers"].items():
         word(key)
-        fields(spec, ("format", "argv", "version", "target_mode"), ("timeout_seconds", "progress_metrics"))
+        fields(spec, ("format", "argv", "version", "target_mode"),
+               ("timeout_seconds", "progress_metrics", "review_files"))
         word(spec["version"])
+        if "review_files" in spec:
+            for file in strings(spec["review_files"]):
+                relative = Path(file)
+                if (not relative.parts or relative.is_absolute() or relative.as_posix() != file
+                        or ".." in relative.parts):
+                    raise ValueError("review_files must name canonical project-relative files")
         if spec["target_mode"] not in ("local-process", "external-service"):
             raise ValueError("unknown target_mode")
         validate_checker(spec)
@@ -170,8 +177,9 @@ def settings(path):
     return config, root, specs
 
 
-def check_file_arguments(argv, root, baselines):
+def check_file_arguments(argv, root, baselines, *, review_files=()):
     """Directly named project files must be registered as checker inputs."""
+    files = []
     for arg in argv[1:]:
         value = arg.partition("=")[2] if arg.startswith("--") and "=" in arg else arg
         candidate = root / value
@@ -187,6 +195,14 @@ def check_file_arguments(argv, root, baselines):
             file = candidate.resolve()
             if file != candidate.absolute() or not any(file.is_relative_to(b) for b in baselines):
                 raise ValueError(f"checker file missing from baseline or linked: {arg}")
+            files.append(file.relative_to(root).as_posix())
+    for file in review_files:
+        selected = root / file
+        if (not any(selected.is_relative_to(b) for b in baselines)
+                or selected.resolve() != selected or not selected.is_file()):
+            raise ValueError(f"review_files entry must be a regular unlinked baseline file: {file}")
+        files.append(file)
+    return files
 
 
 def programs(specs, root):

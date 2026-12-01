@@ -102,6 +102,8 @@ class Connection:
             failed = False
         except (ValueError, OSError, sqlite3.Error) as exc:
             value = {"error": getattr(exc, "code", type(exc).__name__), "detail": str(exc), "next_action": "stop"}
+            if value["error"] == "TIME_BUDGET" and getattr(exc, "details", None):
+                value["time_budget"] = exc.details
             failed = True
         except Exception as exc:
             # The service may have reserved an attempt before the unexpected error.

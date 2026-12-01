@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import checkpoints, guidance, inputs, progress
-from .adapters import ADAPTER_VERSION, FORMATS, run_checker
+from .adapters import ADAPTER_VERSION, CHECKER_FAULT_CODES, FORMATS, run_checker
 from .history import History, HistoryError
 from .visual import PreviewBudget
 
@@ -68,27 +68,47 @@ class Service:
         self.task = self.config["task"]
         self.history = History(state, readonly=readonly)
 
-    def _criteria(self, *, selected_files=None):
+    def _criteria(self, *, selected_files=None, checker_digests=None):
         baselines = [(self.root / path).resolve() for path in self.config["baseline"]]
-        for spec in self.specs.values():
-            inputs.check_file_arguments(spec["argv"], self.root, baselines)
+        checker_files = {}
+        hashes = dict(selected_files or {}) if checker_digests is not None else selected_files
+        for key, spec in self.specs.items():
+            files = inputs.check_file_arguments(spec["argv"], self.root, baselines,
+                                                review_files=spec.get("review_files", ()))
+            if checker_digests is not None and key in checker_digests:
+                checker_files[key] = files
+                for file in files:
+                    hashes.setdefault(file, None)
         criteria = {
             "adapter_version": ADAPTER_VERSION,
             "config": inputs.digest(self.config),
             "root": str((self.path.parent / self.config["root"]).resolve(strict=True)),
-            "baseline": inputs.inventory(self.root, self.config["baseline"], selected_files=selected_files),
+            "baseline": inputs.inventory(self.root, self.config["baseline"], selected_files=hashes),
             "programs": inputs.programs(self.specs, self.root),
         }
         # An older contract could name this format while it was still unsupported.
         # Enabling its execution requires a new registration under explicit review.
         if any(spec["format"] == "playwright-browser" for spec in self.specs.values()):
             criteria["browser_adapter_version"] = 1
+        # Reuse the frozen baseline read. Only inputs to the implicated command
+        # (not other baselines or version labels) can release a checker review.
+        for key, files in checker_files.items():
+            if any(hashes[file] is None for file in files):
+                raise ValueError("checker review input was unavailable during baseline capture")
+            checker_digests[key] = inputs.digest({
+                "format": self.specs[key]["format"], "argv": self.specs[key]["argv"],
+                "program": criteria["programs"][key],
+                "files": {file: hashes[file] for file in files},
+            })
+        if selected_files is not None and hashes is not selected_files:
+            selected_files.update({file: hashes[file] for file in selected_files})
         return criteria
 
     def register(self, contract, *, previous=None, reason=None):
         contract = inputs.checklist(contract)
         inputs.browser_scope(contract["items"], self.config["target"], self.config["baseline"])
-        frozen = {"checklist": contract, "criteria": self._criteria()}
+        reviewed = dict.fromkeys(self.specs) if previous is not None else None
+        frozen = {"checklist": contract, "criteria": self._criteria(checker_digests=reviewed)}
         # Reopening a checklist preserves the exact policy version that was reviewed.
         try:
             _, active = self.history.contract(self.task)
@@ -101,15 +121,18 @@ class Service:
         else:
             frozen["repair_policy"] = progress.repair_policy(self.config.get("repair"))
         signature = inputs.digest(frozen)
-        self.history.register(self.task, signature, frozen, previous=previous, reason=reason)
+        self.history.register(self.task, signature, frozen, previous=previous, reason=reason,
+                              checker_digests=reviewed, checker_review_files={
+                                  key: sorted(spec.get("review_files", ())) for key, spec in self.specs.items()})
         unknown = sorted({i["checker"] for i in contract["items"]} - self.specs.keys())
         return {"task": self.task, "contract": signature, "unsupported_checkers": unknown,
                 "items": len(contract["items"])}
 
-    def _current(self, frozen, *, selected_files=None):
+    def _current(self, frozen, *, selected_files=None, checker_digests=None):
         try:
             if (inputs.digest(inputs.load(self.path)) != frozen["criteria"]["config"]
-                    or self._criteria(selected_files=selected_files) != frozen["criteria"]):
+                    or self._criteria(selected_files=selected_files, checker_digests=checker_digests)
+                    != frozen["criteria"]):
                 return None, "CHECKER_CHANGE_REVIEW_REQUIRED"
         except (OSError, ValueError):
             return None, "CHECKER_CHANGE_REVIEW_REQUIRED"
@@ -118,10 +141,14 @@ class Service:
         except (OSError, ValueError):
             return None, "TARGET_UNAVAILABLE"
 
-    def snapshot(self):
+    def snapshot(self, *, include_budget_history=False):
         signature, frozen = self.history.contract(self.task)
         target, issue = self._current(frozen)
-        return {"contract": signature, "snapshot": target, "issue": issue}
+        budget = self._time_budget(signature, frozen, issue, include_changes=include_budget_history)
+        stop = self.history.lineage_stop(self.task, next_seconds=budget["required_seconds"],
+                                        next_calls=budget["required_calls"])
+        return {"contract": signature, "snapshot": target, "issue": issue, "lineage_stop_reason": stop,
+                "time_budget": budget}
 
     def _plan(self, frozen):
         cases = defaultdict(dict)
@@ -149,6 +176,20 @@ class Service:
             unsupported[item["id"]] = code
         return cases, unsupported
 
+    def _reservation(self, cases):
+        return sum(self.specs[key].get("timeout_seconds", 30) for key in cases)
+
+    def _time_budget(self, signature, frozen, issue, *, include_changes=False):
+        budget = self.history.time_budget(self.task, include_changes=include_changes)
+        if budget["contract"] != signature:
+            raise HistoryError("STALE_CONTRACT")
+        if issue:
+            return {**budget, "required_calls": None, "required_seconds": None, "shortfall_seconds": None}
+        cases, _ = self._plan(frozen)
+        required = self._reservation(cases)
+        return {**budget, "required_calls": len(cases), "required_seconds": required,
+                "shortfall_seconds": max(0, required - budget["remaining_seconds"])}
+
     def submit(self, signature, snapshot, request):
         inputs.word(request)
         head, frozen = self.history.contract(self.task)
@@ -162,7 +203,7 @@ class Service:
         cases, unsupported = self._plan(frozen)
         # The contract already binds environment, commands, baselines and runner bytes.
         fresh, run = self.history.begin(self.task, head, request, target, calls=len(cases),
-                                        seconds=sum(self.specs[k].get("timeout_seconds", 30) for k in cases))
+                                        seconds=self._reservation(cases))
         if not fresh:
             return self.status(run["run_id"])
         started = now()
@@ -183,13 +224,17 @@ class Service:
                 hashes = {view[field]: None for view in selected.values()
                           for field in ("target", "reference") if field in view}
                 browser_options = {"browser_cases": selected, "browser_hashes": hashes}
-            observed_target, issue = self._current(frozen, selected_files=hashes)
+            checker_digest = {key: None}
+            observed_target, issue = self._current(frozen, selected_files=hashes, checker_digests=checker_digest)
             if issue or observed_target != target:
                 change = issue or "TARGET_CHANGED"
                 break
             binary = frozen["criteria"]["programs"][key][0]
             reports[key] = run_checker({**spec, "argv": [binary, *spec["argv"][1:]]}, list(selected),
                                        self.root, preview_budget=preview_budget, **browser_options)
+            if any(case["code"] in CHECKER_FAULT_CODES for case in reports[key]["cases"].values()):
+                reports[key]["receipt"]["checker_input_digest"] = checker_digest[key]
+                reports[key]["receipt"]["checker_review_files"] = sorted(spec.get("review_files", ()))
             if reports[key]["receipt"]["reason"] == "OUTCOME_UNKNOWN":
                 uncertain = True
                 break
@@ -216,6 +261,8 @@ class Service:
         decision = verdict(rows)
         if actual != target or issue:
             decision = "BLOCKED" if issue == "CHECKER_CHANGE_REVIEW_REQUIRED" else "STALE"
+        elif not uncertain and any("checker_input_digest" in report["receipt"] for report in reports.values()):
+            decision, issue = "BLOCKED", "CHECKER_REVIEW_REQUIRED"
         if uncertain and decision == "PASSED":
             decision = "UNVERIFIED"
         result = {"verdict": decision, "started_at": started, "finished_at": now(),
@@ -242,6 +289,7 @@ class Service:
             raise ValueError("run belongs to another task")
         head, frozen = self.history.contract(self.task)
         target, issue = self._current(frozen)
+        budget = self._time_budget(head, frozen, issue)
         decision = None
         if head != run["contract_digest"]:
             decision, issue = "STALE", "CONTRACT_CHANGED"
@@ -249,11 +297,16 @@ class Service:
             decision = "BLOCKED"
         elif issue or target != run["input_digest"]:
             decision, issue = "STALE", issue or "TARGET_CHANGED"
-        stop = self.history.lineage_stop(self.task)
+        stop = self.history.lineage_stop(self.task, next_seconds=budget["required_seconds"],
+                                        next_calls=budget["required_calls"])
         if stop == "OUTCOME_UNKNOWN":
             decision = "UNVERIFIED" if decision is None else decision
+        if run["stop_reason"] == "TIME_BUDGET" and head == run["contract_digest"] and not stop:
+            # The original receipt remains immutable. Its stop governed the old
+            # limit; advice for the current run uses the reviewed limit instead.
+            run = {**run, "recorded_stop_reason": run["stop_reason"], "stop_reason": None}
         response = view(run, decision)
-        response.update(current_issue=issue, lineage_stop_reason=stop)
+        response.update(current_issue=issue, lineage_stop_reason=stop, time_budget=budget)
         if stop:
             response["next_action"] = "stop"
         elif "repair_policy" in frozen and response["current_verdict"] == "CHANGES_REQUIRED":

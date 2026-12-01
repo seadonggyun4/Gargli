@@ -43,14 +43,16 @@ TOOLS = [
                        "repair_guidance.focus_items, measured location, and attached comparisons to fix the product. "
                        "Keep repair_guidance.protect_items passing and the criteria fixed. Call gargli_status with no arguments "
                        "for its fresh snapshot and submit again in this conversation. On stop, "
-                       "report the blocker. On report, verify current status and summarize.",
+                       "report the blocker. For TIME_BUDGET, report the required and remaining reserved seconds "
+                       "to the operator. On report, verify current status and summarize.",
         "inputSchema": _object({"contract": _DIGEST, "snapshot": _DIGEST, "request_id": _TEXT},
                                ("contract", "snapshot", "request_id")),
     },
     {
         "name": "gargli_status",
         "description": "Read only. With no arguments, return the active contract and current target "
-                       "snapshot for submission. With run_id or request_id, return that run and "
+                       "snapshot for submission, with the task's time budget and cost of a fresh reservation. "
+                       "With run_id or request_id, return that run and "
                        "its current verdict. After a lost submit response, look up the original "
                        "request_id and stop if the outcome is uncertain.",
         "inputSchema": {**_object({"run_id": _TEXT, "request_id": _TEXT}), "maxProperties": 1},

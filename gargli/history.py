@@ -12,13 +12,35 @@ from . import progress
 
 
 class HistoryError(ValueError):
-    def __init__(self, code):
+    def __init__(self, code, *, details=None):
         self.code = code
+        self.details = details or {}
         super().__init__(code)
 
 
 _APPLICATION_ID = 0x47525141  # GRQA
-_SCHEMA_VERSION = 1
+_BASE_SCHEMA_VERSION = 1
+_BUDGET_SCHEMA_VERSION = 2
+DEFAULT_TIME_BUDGET = 3600
+
+# Install atomically on the first approved budget change. A pre-upgrade writer
+# that already opened this DB cannot reserve a run on a newly amended task
+# using stale code: its INSERT would supply the default budget revision zero.
+_BUDGET_MIGRATION = (
+    """CREATE TABLE time_budget_changes (
+        task TEXT NOT NULL, revision INTEGER NOT NULL,
+        contract TEXT NOT NULL, change_id TEXT NOT NULL, old_limit INTEGER NOT NULL,
+        new_limit INTEGER NOT NULL, used_seconds INTEGER NOT NULL,
+        last_run_id TEXT REFERENCES runs(run_id), reason TEXT NOT NULL, changed_at TEXT NOT NULL,
+        PRIMARY KEY(task,revision), UNIQUE(task,change_id),
+        FOREIGN KEY(task,contract) REFERENCES contracts(lineage,digest)
+    )""",
+    "ALTER TABLE runs ADD COLUMN budget_revision INTEGER NOT NULL DEFAULT 0",
+    """CREATE TRIGGER require_current_budget BEFORE INSERT ON runs
+       WHEN NEW.budget_revision != coalesce(
+           (SELECT max(revision) FROM time_budget_changes WHERE task=NEW.lineage), 0)
+       BEGIN SELECT raise(ABORT, 'STALE_BUDGET_REVISION'); END""",
+)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS lineages (
@@ -98,7 +120,7 @@ class History:
                 if statement.strip():
                     db.execute(statement)
             db.execute(f'PRAGMA application_id={_APPLICATION_ID}')
-            db.execute(f'PRAGMA user_version={_SCHEMA_VERSION}')
+            db.execute(f'PRAGMA user_version={_BASE_SCHEMA_VERSION}')
 
     @staticmethod
     def _known_database(db):
@@ -108,7 +130,7 @@ class History:
             return False
         if app_id != _APPLICATION_ID:
             raise HistoryError('NOT_GARGLI_HISTORY')
-        if version != _SCHEMA_VERSION:
+        if version not in (_BASE_SCHEMA_VERSION, _BUDGET_SCHEMA_VERSION):
             raise HistoryError('UNSUPPORTED_HISTORY_VERSION')
         return True
 
@@ -142,6 +164,7 @@ class History:
     @staticmethod
     def _view(row, limit):
         run = dict(row)
+        run.pop('budget_revision', None)
         run['result'] = json.loads(run['result']) if run['result'] is not None else None
         run['failures'] = json.loads(run['failures'])
         run['remaining_revisions'] = max(0, limit + 1 - run['attempt'])
@@ -164,7 +187,33 @@ class History:
             raise HistoryError('INVALID_REPAIR_POLICY')
         return normalized
 
-    def register(self, lineage, contract_digest, contract_dict, *, previous=None, reason=None):
+    @staticmethod
+    def _record_checker_review(db, lineage, contract, reason, checker_digests, checker_review_files):
+        last = db.execute('SELECT run_id,stop_reason FROM runs WHERE lineage=? ORDER BY attempt DESC LIMIT 1',
+                          (lineage,)).fetchone()
+        if not last or last['stop_reason'] != 'CHECKER_REVIEW_REQUIRED':
+            return
+        result = json.loads(History._run(db, last['run_id'])['result'])
+        affected = {name: receipt for name, receipt in result.get('receipts', {}).items()
+                    if 'checker_input_digest' in receipt}
+        declarations = checker_review_files or {}
+        if not affected or not checker_digests or any(
+                not checker_digests.get(name) or checker_digests[name] == receipt['checker_input_digest']
+                or declarations.get(name, []) != receipt.get('checker_review_files', [])
+                for name, receipt in affected.items()):
+            raise HistoryError('CHECKER_REVIEW_REQUIRED')
+        # The association proves that the review happened after the fault. A
+        # concurrent contract revision while a checker was running cannot clear it.
+        db.execute('''CREATE TABLE IF NOT EXISTS checker_reviews (
+            task TEXT NOT NULL, contract TEXT NOT NULL, run_id TEXT NOT NULL REFERENCES runs,
+            reason TEXT NOT NULL, reviewed_at TEXT NOT NULL,
+            PRIMARY KEY(task,contract,run_id), FOREIGN KEY(task,contract) REFERENCES contracts(lineage,digest)
+        )''')
+        db.execute('INSERT INTO checker_reviews VALUES (?,?,?,?,?) ON CONFLICT(task,contract,run_id) DO NOTHING',
+                   (lineage, contract, last['run_id'], reason, _now()))
+
+    def register(self, lineage, contract_digest, contract_dict, *, previous=None, reason=None,
+                 checker_digests=None, checker_review_files=None):
         policy = self._policy(contract_dict)
         cap = policy['max_revisions'] if policy is not None else None
         body = _json(contract_dict)
@@ -177,6 +226,9 @@ class History:
                     raise HistoryError('CONTRACT_DIGEST_CONFLICT')
                 if head[0] != contract_digest:
                     raise HistoryError('STALE_CONTRACT')
+                if previous == head[0] and isinstance(reason, str) and reason.strip():
+                    self._record_checker_review(db, lineage, contract_digest, reason,
+                                                checker_digests, checker_review_files)
                 return
             if head is None:
                 if previous is not None:
@@ -193,6 +245,9 @@ class History:
                                (cap, cap, lineage))
             db.execute('INSERT INTO contracts VALUES (?,?,?,?,?)',
                        (lineage, contract_digest, body, previous, reason))
+            if head is not None:
+                self._record_checker_review(db, lineage, contract_digest, reason,
+                                            checker_digests, checker_review_files)
 
     def contract(self, lineage):
         with closing(self._connect()) as db:
@@ -202,8 +257,84 @@ class History:
                 raise HistoryError('UNKNOWN_CONTRACT')
             return row[0], json.loads(row[1])
 
+    @staticmethod
+    def _budget_revision(db, lineage):
+        if db.execute('PRAGMA user_version').fetchone()[0] == _BASE_SCHEMA_VERSION:
+            return 0
+        return db.execute('SELECT coalesce(max(revision),0) FROM time_budget_changes WHERE task=?',
+                          (lineage,)).fetchone()[0]
+
+    @staticmethod
+    def _time_cost(limit, used, required):
+        return {'max_seconds': limit, 'used_seconds': used, 'remaining_seconds': limit - used,
+                'required_seconds': required, 'shortfall_seconds': max(0, used + required - limit)}
+
+    def _budget_state(self, db, task):
+        used = db.execute('SELECT coalesce(sum(seconds),0) FROM runs WHERE lineage=?',
+                          (task['id'],)).fetchone()[0]
+        last = db.execute('SELECT run_id,state FROM runs WHERE lineage=? ORDER BY attempt DESC LIMIT 1',
+                          (task['id'],)).fetchone()
+        limit = task['max_seconds'] if task['max_seconds'] is not None else DEFAULT_TIME_BUDGET
+        state = dict(task=task['id'], contract=task['head'], max_seconds=limit, used_seconds=used,
+                     remaining_seconds=limit - used, revision=self._budget_revision(db, task['id']),
+                     last_run_id=last['run_id'] if last else None)
+        return state, last
+
+    def time_budget(self, lineage, *, include_changes=True):
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN')
+            state, _ = self._budget_state(db, self._lineage(db, lineage))
+            if include_changes:
+                state['changes'] = []
+                if state['revision']:
+                    events = db.execute('SELECT * FROM time_budget_changes WHERE task=? ORDER BY revision',
+                                        (lineage,))
+                    state['changes'] = [dict(row) for row in events]
+            return state
+
+    def set_time_budget(self, lineage, *, contract, expected_limit, expected_used, expected_revision,
+                        new_limit, change_id, reason):
+        """Set the absolute task limit once against the operator's reviewed state."""
+        if self.readonly:
+            raise HistoryError('READ_ONLY_HISTORY')
+        numbers = (expected_limit, expected_used, expected_revision, new_limit)
+        if (any(type(n) is not int or not 0 <= n < 2**31 for n in numbers) or new_limit == 0
+                or not isinstance(change_id, str) or not change_id.strip() or len(change_id) > 256
+                or not isinstance(contract, str) or not contract.strip()
+                or not isinstance(reason, str) or not reason.strip() or len(reason) > 4096):
+            raise HistoryError('INVALID_BUDGET_CHANGE')
+        requested = dict(task=lineage, contract=contract, change_id=change_id, revision=expected_revision + 1,
+                         old_limit=expected_limit, new_limit=new_limit, used_seconds=expected_used, reason=reason)
+        with self._write() as db:
+            state, last = self._budget_state(db, self._lineage(db, lineage))
+            if state['revision']:
+                prior = db.execute('SELECT * FROM time_budget_changes WHERE task=? AND change_id=?',
+                                   (lineage, change_id)).fetchone()
+                if prior:
+                    if any(prior[k] != v for k, v in requested.items()):
+                        raise HistoryError('BUDGET_CHANGE_CONFLICT')
+                    return dict(prior)
+            if (state['contract'], state['max_seconds'], state['used_seconds'], state['revision']) != (
+                    contract, expected_limit, expected_used, expected_revision):
+                raise HistoryError('BUDGET_STATE_CHANGED')
+            if last and last['state'] == 'OUTCOME_UNKNOWN':
+                raise HistoryError('OUTCOME_UNKNOWN')
+            if new_limit == expected_limit or (new_limit < expected_limit and (last or expected_revision)):
+                raise HistoryError('INVALID_BUDGET_CHANGE')
+            if db.execute('PRAGMA user_version').fetchone()[0] == _BASE_SCHEMA_VERSION:
+                for statement in _BUDGET_MIGRATION:
+                    db.execute(statement)
+                db.execute(f'PRAGMA user_version={_BUDGET_SCHEMA_VERSION}')
+            event = dict(requested, last_run_id=state['last_run_id'], changed_at=_now())
+            db.execute('''INSERT INTO time_budget_changes
+                       (task,contract,change_id,revision,old_limit,new_limit,used_seconds,reason,last_run_id,changed_at)
+                       VALUES (:task,:contract,:change_id,:revision,:old_limit,:new_limit,:used_seconds,
+                               :reason,:last_run_id,:changed_at)''', event)
+            db.execute('UPDATE lineages SET max_seconds=? WHERE id=?', (new_limit, lineage))
+            return event
+
     def begin(self, lineage, contract_digest, request_id, input_digest, *, max_revisions=None,
-              max_calls=256, max_seconds=3600, max_requests=256, calls=1, seconds=1):
+              max_calls=256, max_seconds=DEFAULT_TIME_BUDGET, max_requests=256, calls=1, seconds=1):
         """Return (should_dispatch, run). Budgets reserve worst-case checker cost.
 
         A crashed process can leave the first state permanently OUTCOME_UNKNOWN.
@@ -225,7 +356,7 @@ class History:
                     cap = min(cap, policy['max_revisions']) if cap is not None else policy['max_revisions']
                 if cap is not None:
                     limits = (cap if max_revisions is None else min(cap, max_revisions), *limits[1:])
-                db.execute('''UPDATE lineages SET max_revisions=?,max_calls=?,max_seconds=?,max_requests=?
+                db.execute('''UPDATE lineages SET max_revisions=?,max_calls=?,max_seconds=coalesce(max_seconds,?),max_requests=?
                               WHERE id=?''', (*limits, lineage))
                 task = self._lineage(db, lineage)
             alias = db.execute('SELECT run_id FROM requests WHERE lineage=? AND id=?',
@@ -255,8 +386,12 @@ class History:
                 return False, self._view(existing, task['max_revisions'])
             previous = db.execute('SELECT * FROM runs WHERE lineage=? ORDER BY attempt DESC LIMIT 1',
                                   (lineage,)).fetchone()
-            stop = self._active_stop(previous, task['head'], policy is not None)
+            revision = self._budget_revision(db, lineage)
+            stop = self._active_stop(db, previous, task['head'], policy is not None, revision)
             if stop:
+                if stop == 'TIME_BUDGET':
+                    state, _ = self._budget_state(db, task)
+                    raise HistoryError(stop, details=self._time_cost(task['max_seconds'], state['used_seconds'], seconds))
                 raise HistoryError(stop)
             count, used_calls, used_seconds = db.execute('''SELECT count(*),coalesce(sum(calls),0),
                 coalesce(sum(seconds),0) FROM runs WHERE lineage=?''', (lineage,)).fetchone()
@@ -265,12 +400,15 @@ class History:
             if used_calls + calls > task['max_calls']:
                 raise HistoryError('CALL_BUDGET')
             if used_seconds + seconds > task['max_seconds']:
-                raise HistoryError('TIME_BUDGET')
+                raise HistoryError('TIME_BUDGET', details=self._time_cost(task['max_seconds'], used_seconds, seconds))
             run_id = uuid4().hex
-            db.execute('''INSERT INTO runs(run_id,lineage,contract_digest,input_digest,attempt,state,
-                       started_at,failures,stop_reason,calls,seconds) VALUES (?,?,?,?,?,?,?,?,?,?,?)''',
-                       (run_id, lineage, contract_digest, input_digest, count+1, 'OUTCOME_UNKNOWN',
-                        _now(), '[]', 'OUTCOME_UNKNOWN', calls, seconds))
+            columns = 'run_id,lineage,contract_digest,input_digest,attempt,state,started_at,failures,stop_reason,calls,seconds'
+            values = (run_id, lineage, contract_digest, input_digest, count+1, 'OUTCOME_UNKNOWN',
+                      _now(), '[]', 'OUTCOME_UNKNOWN', calls, seconds)
+            if revision:
+                columns += ',budget_revision'
+                values += (revision,)
+            db.execute(f'INSERT INTO runs({columns}) VALUES ({",".join("?" for _ in values)})', values)
             db.execute('INSERT INTO requests VALUES (?,?,?)', (lineage, request_id, run_id))
             return True, self._view(self._run(db, run_id), task['max_revisions'])
 
@@ -349,6 +487,9 @@ class History:
                 recent = db.execute('SELECT failures FROM runs WHERE lineage=? AND attempt<? ORDER BY attempt DESC LIMIT 2',
                                     (row['lineage'], row['attempt'])).fetchall()
                 reason = 'OUTCOME_UNKNOWN' if uncertain else _failure_stop(signatures, recent)
+            if not uncertain and (result.get('issue') == 'CHECKER_REVIEW_REQUIRED' or
+                    any('checker_input_digest' in receipt for receipt in result.get('receipts', {}).values())):
+                reason = 'CHECKER_REVIEW_REQUIRED'
             if signatures and reason is None:
                 used_calls, used_seconds = db.execute('SELECT sum(calls),sum(seconds) FROM runs WHERE lineage=?',
                                                       (row['lineage'],)).fetchone()
@@ -372,10 +513,21 @@ class History:
             return self._view(self._run(db, run_id), task['max_revisions'])
 
     @staticmethod
-    def _active_stop(row, head, has_progress_policy):
+    def _active_stop(db, row, head, has_progress_policy, budget_revision):
         if not row:
             return None
         reason = row['stop_reason']
+        if reason == 'CHECKER_REVIEW_REQUIRED':
+            exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='checker_reviews'").fetchone()
+            if exists and db.execute('SELECT 1 FROM checker_reviews WHERE contract=? AND run_id=?',
+                                     (head, row['run_id'])).fetchone():
+                return None
+            return reason
+        # The receipt is immutable. Only a budget amendment after this run
+        # allows admission to check its time cost again against the new ceiling.
+        if reason == 'TIME_BUDGET' and budget_revision:
+            if budget_revision > row['budget_revision']:
+                return None
         if row['contract_digest'] != head:
             if reason in progress.CONTRACT_STOPS:
                 return None
@@ -385,23 +537,38 @@ class History:
                 return None
         return reason
 
-    def lineage_stop(self, lineage):
+    def lineage_stop(self, lineage, *, next_seconds=None, next_calls=None):
         with closing(self._connect()) as db, db:
             db.execute('BEGIN')
-            row = db.execute('''SELECT r.contract_digest,r.stop_reason,r.run_id,l.head,l.requests_used,l.max_requests
-                                FROM runs r JOIN lineages l ON r.lineage=l.id WHERE l.id=?
-                                ORDER BY r.attempt DESC LIMIT 1''', (lineage,)).fetchone()
+            revision = self._budget_revision(db, lineage)
+            stamp = 'budget_revision' if revision else '0 AS budget_revision'
+            row = db.execute(f'''SELECT run_id,contract_digest,stop_reason,attempt,calls,seconds,{stamp}
+                                FROM runs WHERE lineage=? ORDER BY attempt DESC LIMIT 1''',
+                             (lineage,)).fetchone()
             if row is None:
                 return None
-            reason = row['stop_reason']
-            same_contract = row['contract_digest'] == row['head']
-            at_limit = row['requests_used'] >= row['max_requests']
-            if (reason and same_contract) or (not reason and not at_limit):
-                return reason
+            task = self._lineage(db, lineage)
+            same_contract = row['contract_digest'] == task['head']
+            at_limit = task['requests_used'] >= task['max_requests']
+            if not row['stop_reason'] and not at_limit:
+                return None
             head_body = db.execute('SELECT body FROM contracts WHERE lineage=? AND digest=?',
-                                   (lineage, row['head'])).fetchone()[0]
+                                   (lineage, task['head'])).fetchone()[0]
             has_policy = 'repair_policy' in json.loads(head_body)
-            reason = self._active_stop(row, row['head'], has_policy)
+            reason = self._active_stop(db, row, task['head'], has_policy, revision)
+            if row['stop_reason'] == 'TIME_BUDGET' and not reason:
+                used_calls, used_seconds = db.execute('SELECT sum(calls),sum(seconds) FROM runs WHERE lineage=?',
+                                                       (lineage,)).fetchone()
+                calls = row['calls'] if next_calls is None else next_calls
+                seconds = row['seconds'] if next_seconds is None else next_seconds
+                if row['attempt'] > task['max_revisions']:
+                    return 'REVISION_LIMIT'
+                if used_calls + calls > task['max_calls']:
+                    return 'CALL_BUDGET'
+                if used_seconds + seconds > task['max_seconds']:
+                    return 'TIME_BUDGET'
+                if at_limit:
+                    return 'REQUEST_BUDGET'
             if reason or not has_policy or not at_limit:
                 return reason
             # Aliases spend requests without creating attempts. A previously

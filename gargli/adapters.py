@@ -25,6 +25,7 @@ ADAPTER_VERSION = 1
 FORMATS = {"cases-json", "playwright-json", "playwright-browser"}
 OUTPUT_LIMIT = 4 * 1024 * 1024  # Combined stdout and stderr, before parsing.
 OBSERVATION_LIMIT = 2048
+CHECKER_FAULT_CODES = {"CHECKER_ERROR", "INVALID_CHECKER_ERROR", "INVALID_REPORT", "LAUNCH_ERROR"}
 
 
 def _finite_number(value):
@@ -172,6 +173,13 @@ def _case_rows(report, definitions, requested, preview_budget):
     for row in _rows(report["cases"]):
         case = _text(row["id"])
         seen = row.get("observed")
+        if row.get("code") == "CHECKER_ERROR":
+            if row.get("status") == "UNVERIFIED" and isinstance(seen, str) and seen.strip():
+                yield case, "UNVERIFIED", "CHECKER_ERROR", _text(seen)[:OBSERVATION_LIMIT], {}
+            else:
+                yield case, "UNVERIFIED", "INVALID_CHECKER_ERROR", (
+                    "CHECKER_ERROR requires status UNVERIFIED and a non-empty observation."), {}
+            continue
         if not isinstance(seen, str) or not seen.strip():
             yield case, "UNVERIFIED", "MISSING_OBSERVATION", "Checker supplied no observation.", {}
             continue
@@ -278,7 +286,9 @@ def run_checker(spec: dict, cases: list[str], root: Path, *, browser_cases=None,
                 if case not in requested:
                     continue
                 if case in selected:
-                    status, code, observed = "UNVERIFIED", "AMBIGUOUS_CASE", "Multiple results match this case."
+                    conflicting_fault = code in CHECKER_FAULT_CODES or selected[case]["code"] in CHECKER_FAULT_CODES
+                    code = "INVALID_CHECKER_ERROR" if conflicting_fault else "AMBIGUOUS_CASE"
+                    status, observed = "UNVERIFIED", "Multiple results match this case."
                     extra = {}
                 elif status == "PASS" and exit_code != 0:
                     status, code = "UNVERIFIED", "CHECKER_EXIT"

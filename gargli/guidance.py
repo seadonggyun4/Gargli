@@ -5,6 +5,7 @@ from decimal import Decimal
 import math
 
 from . import png
+from .adapters import CHECKER_FAULT_CODES
 
 
 def _run_ref(run):
@@ -73,6 +74,14 @@ def describe(run, compared):
         "remaining_revisions": run["remaining_revisions"],
     }
     if action == "stop":
+        if reason == "CHECKER_REVIEW_REQUIRED":
+            guidance["checker_errors"] = [
+                {"item": r["id"], "checker": r["checker"], "code": r["code"], "observed": r["observed"],
+                 "evidence": r["evidence"]} for r in rows if r["code"] in CHECKER_FAULT_CODES]
+            guidance["product_failures"] = [r["id"] for r in rows if r["status"] == "FAIL"]
+            guidance["instruction"] = ("Report the checker faults and any independently observed product failures. "
+                                       "An operator must fix and review the checker before another submission.")
+            return guidance
         guidance["instruction"] = "Report this stop, the observed score and unresolved items. End this repair."
         return guidance
     if action == "report":

@@ -54,6 +54,16 @@ Use [the example configuration](../examples/login/gargli.json) and [checklist](.
 {"cases":[{"id":"invalid","status":"FAIL","observed":"HTTP 401 with a session cookie"}]}
 ```
 
+A checker that detects its own invalid measurement can report the affected case explicitly:
+
+```json
+{"cases":[{"id":"amount","status":"UNVERIFIED","code":"CHECKER_ERROR","observed":"The checker selected a checkbox for a numeric fill operation."}]}
+```
+
+Preserve the case code through any reporting wrapper. A wrong computed amount or an absent required control with a valid locator is an observed product failure. A checker fault leaves the affected case unverified and pauses automated repairs for operator review. Inspect `repair_guidance.checker_errors` for the affected measurements and `product_failures` for independently observed failures. A checker review preserves the previous best and stagnation count.
+
+If a command imports helper files, register them in its checker configuration before the run, for example `"review_files": ["checks/behavior.cjs"]`. Each path must be a regular file in the declared baseline. After correcting an implicated checker input, the operator runs the existing `revise` command with the previous contract and a reason. Keep the declared helper paths fixed for that review. A change only to the product, checklist wording or checker version label leaves the stop in force. The next submission remains subject to the task's existing limits.
+
 **Playwright Test.** Install the project's Node and Playwright dependencies separately. Select `playwright-json` and configure the existing runner with the JSON reporter writing to stdout, for example `["./node_modules/.bin/playwright", "test", "--reporter=json", "--workers=1", "--retries=0"]`. Bind an item to an exact, unique test title. Multiple projects with the same title, flaky or retried tests, and skipped tests do not supply a passing case. Browser tests additionally need the browsers required by the project. Report import from an earlier run is unsupported.
 
 ## Check a screen or a visual reference
@@ -115,7 +125,7 @@ SQLite reserves the attempt before launching the first checker. An identical sub
 
 ## Continue repairs while the product improves
 
-A new checklist allows an initial submission plus 12 changed submissions by default. The default patience is two consecutive comparable submissions without a new best. The coverage rule below allows a targeted continuation when a submission reaches that limit. To choose different limits **before registration**, set `"repair": {"max_revisions": 12, "patience": 2}` in the operator config. The supported ranges are 0–64 revisions and 1–16 consecutive non-improvements. The lineage also shares ceilings of 256 checker invocations, 3,600 seconds of reserved checker time and 256 accepted submission requests. The per-command timeout defaults to 30 seconds (maximum 300). Captured stdout and stderr together are capped at 4 MiB.
+A new checklist allows an initial submission plus 12 changed submissions by default. The default patience is two consecutive comparable submissions without a new best. The coverage rule below allows a targeted continuation when a submission reaches that limit. To choose different limits **before registration**, set `"repair": {"max_revisions": 12, "patience": 2}` in the operator config. The supported ranges are 0–64 revisions and 1–16 consecutive non-improvements. The lineage allows up to 256 checker invocations and 256 accepted submission requests. Its cumulative reservation limit defaults to 3,600 checker-seconds. The per-command timeout defaults to 30 seconds (maximum 300). Captured stdout and stderr together are capped at 4 MiB.
 
 A new best must preserve the passing cases of the retained best and improve at least one case or measured failure without a meaningful regression elsewhere. For example, 14/15 can remain actionable across several submissions while the last screen moves closer to its reference. A tie, a trade-off or a return to the previous best spends patience. The full checklist must pass on the **current** snapshot. Missing evidence, a judgment call, a changed baseline or an uncertain invocation ends automatic dispatch. A nonzero suite exit attributed to an observed failed case may also mark a sibling case unverified; that sibling must be observed passing before acceptance.
 
@@ -141,3 +151,23 @@ Recovery checks the snapshot digest before and after copying, includes declared 
 Reopening an existing checklist preserves its digest and reviewed policy. Older contracts use their original repeat-stop behavior or version 1 progress policy. An operator can adopt the new policy with `revise`, naming the prior digest and a reason. Already consumed attempts and lineage caps carry forward. [Design rationale and sources (Korean)](progress-aware-repair.ko.md)
 
 CLI exit codes are 0 for a successful operation or current pass, 1 for a non-passing decision or snapshot issue, and 2 for invalid input or a rejected operation. All decisions apply only to the registered scope and observed inputs.
+
+## Manage the task's reserved checker time
+
+Inspect the registered task using the same configuration and history database as its MCP server. If the server uses a separate history file, pass `--state /path/to/history.db` before the subcommand. Each admitted submission reserves the sum of its checker timeouts. Finishing early retains that reservation. `time-budget` shows usage, the current limit and revision, the next plan's cost and any shortfall.
+
+```sh
+gargli --config /path/to/gargli.json time-budget
+```
+
+For example, a task with 3,540 seconds used and a 1,590-second next plan needs an absolute limit of at least 5,130 seconds. After reviewing the task and contract, an operator can authorize that limit with the local CLI:
+
+```sh
+gargli --config /path/to/gargli.json set-time-budget \
+  --contract "$CONTRACT" --expect-limit 3600 --expect-used 3540 --expect-revision 0 \
+  --limit 5130 --change-id review-window-01 --reason "Approved one full verification of the revised requirements"
+```
+
+Use the contract and numbers returned by the inspection. The write compares them in the same database transaction as the amendment. A stale value requires a fresh inspection. Repeating the exact change ID and inputs returns the original receipt. A conflicting reuse is rejected. The local audit records the reason, prior usage and limit, new limit and revision. Each task retains its own usage across checklist revisions. An amendment does not submit a run or change the separate call and submission limits.
+
+Reading earlier histories uses the existing schema. The first successful amendment upgrades that database transactionally. Point all clients that share it to a compatible runtime before amending it. Preserve the database and its checkpoints together.

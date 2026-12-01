@@ -34,6 +34,8 @@ When several checklist IDs use the same checker and case, each item keeps its ow
 
 The comparable best and the saved coverage candidate can identify different runs. A continuation for a new passing set asks the active agent to protect its new passes and target the regression. Recover either saved version into a fresh directory using the CLI. Resubmission always checks the actual current target. [Repair and checkpoint rules](qa.md#continue-repairs-while-the-product-improves)
 
+A `TIME_BUDGET` response supplies the reserved seconds, limit, next reservation and shortfall. The operator can review an increase using the local CLI. The three MCP tools and the Stop hook keep their existing permissions. A `CHECKER_REVIEW_REQUIRED` stop asks the operator to inspect the checker and the affected unverified cases before continuing. [Operator commands and checker reports](qa.md#manage-the-tasks-reserved-checker-time)
+
 ## Agent instructions
 
 1. Register the entire agreed checklist once. Keep its contract for the task. On an unavailable snapshot or unsupported checker, report the missing condition.
@@ -46,7 +48,7 @@ For the login example, a single request can be “Check the two login cases with
 
 ## Codex Stop hook
 
-Gargli 0.4.0 includes the MCP service and the optional Codex Stop hook in the same pinned Python environment. Select the reviewed project with the plugin’s `gargli-setup` instructions. In that project, use `gargli_register` once to register the agreed checklist and keep its returned contract digest.
+Gargli includes the MCP service and the optional Codex Stop hook in the same pinned Python environment. Select the reviewed project with the plugin’s `gargli-setup` instructions. In that project, use `gargli_register` once to register the agreed checklist and keep its returned contract digest.
 
 The hook runs from trusted project settings. For the vero-mcp installation, replace the absolute paths and contract placeholder in the example below. Use the full path of the installed Gargli plugin directory containing its `uv.lock`, and the same `gargli.json` selected for the MCP. If you installed Gargli into a dedicated Python environment instead, replace the quoted uv invocation through `gargli-codex-hook` with that environment's absolute `bin/gargli-codex-hook` path. Store the hook in the trusted project’s `.codex/hooks.json`.
 
