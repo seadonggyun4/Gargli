@@ -20,5 +20,8 @@ gargli-codex-hook = "gargli.codex_hook:main"
 [tool.setuptools]
 packages = ["gargli"]
 
+[tool.setuptools.package-data]
+gargli = ["layout_probe.cjs"]
+
 [tool.setuptools.dynamic]
 version = {attr = "gargli.__version__"}

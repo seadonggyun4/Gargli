@@ -9,11 +9,12 @@ from zipfile import ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 MODULES = ("__init__", "__main__", "adapters", "browser", "checkpoints", "codex_hook", "guidance", "history", "inputs",
-           "mcp", "mcp_tools", "png", "progress", "service", "visual")
+           "layout", "mcp", "mcp_tools", "png", "progress", "service", "visual")
 SOURCES = {
     "manifest.json": "packaging/desktop/manifest.json",
     "scripts/launcher.py": "packaging/desktop/launcher.py",
     "assets/icon.png": "plugins/gargli/assets/icon.png",
+    "gargli/layout_probe.cjs": "gargli/layout_probe.cjs",
     "LICENSE": "LICENSE",
     "NOTICE": "NOTICE",
     **{f"gargli/{module}.py": f"gargli/{module}.py" for module in MODULES},

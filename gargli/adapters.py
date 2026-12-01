@@ -16,7 +16,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import visual
+from . import layout, visual
 from .png import ComparisonBudget
 from .browser import PIXEL_METRIC, browser_result
 
@@ -53,6 +53,8 @@ def validate_checker(spec):
         if spec["format"] != "cases-json":
             raise ValueError("custom progress_metrics require a cases-json checker")
         _validate_metrics(spec["progress_metrics"])
+    if "layout_diagnostics" in spec and (spec["format"] != "cases-json" or type(spec["layout_diagnostics"]) is not bool):
+        raise ValueError("layout_diagnostics is a boolean option for a trusted cases-json checker")
     argv = spec.get("argv")
     if (not isinstance(argv, list) or not 1 <= len(argv) <= 256
             or not all(isinstance(arg, str) and "\0" not in arg for arg in argv)
@@ -166,7 +168,7 @@ def _reported_metrics(row, definitions):
     return {"progress_metrics": metrics} if metrics else {}
 
 
-def _case_rows(report, definitions, requested, preview_budget):
+def _case_rows(report, definitions, requested, preview_budget, layout_budget):
     statuses = {"PASS": ("PASS", "CASE_PASSED"), "FAIL": ("FAIL", "CASE_FAILED"),
                 "SKIP": ("UNVERIFIED", "CASE_SKIPPED"), "UNVERIFIED": ("UNVERIFIED", "CASE_UNVERIFIED"),
                 "NEEDS_JUDGMENT": ("NEEDS_JUDGMENT", "NEEDS_JUDGMENT")}
@@ -190,6 +192,17 @@ def _case_rows(report, definitions, requested, preview_budget):
                 extra["visual_evidence"] = visual.reported(row["visual"], preview_budget, with_previews=status == "FAIL")
             except (ValueError, TypeError, RecursionError, zlib.error):
                 extra["visual_evidence_issue"] = "INVALID_VISUAL_EVIDENCE"
+        if case in requested and status == "FAIL" and layout_budget is not None and "layout" in row:
+            try:
+                geometry = layout.reported(row["layout"], case, extra.get("visual_evidence"))
+                if layout_budget.retain(geometry):
+                    extra["layout_evidence"] = geometry
+                else:
+                    extra["layout_evidence_issue"] = "LAYOUT_BUDGET"
+            except (ValueError, TypeError, KeyError, RecursionError):
+                extra["layout_evidence_issue"] = "INVALID_LAYOUT_EVIDENCE"
+        elif status == "FAIL" and layout_budget is not None and "visual_evidence" in extra:
+            extra["layout_evidence_issue"] = "LAYOUT_NOT_REPORTED"
         yield case, status, code, _text(seen)[:OBSERVATION_LIMIT], extra
 
 
@@ -250,7 +263,7 @@ def _case(status, code, observed, evidence):
 
 
 def run_checker(spec: dict, cases: list[str], root: Path, *, browser_cases=None, browser_hashes=None,
-                preview_budget=None) -> dict:
+                preview_budget=None, layout_budget=None) -> dict:
     """Project selected cases from one invocation, plus its shared execution receipt."""
     validate_checker(spec)
     if preview_budget is None:
@@ -278,7 +291,8 @@ def run_checker(spec: dict, cases: list[str], root: Path, *, browser_cases=None,
                                 parse_constant=_reject_constant)
             requested = set(cases)
             if spec["format"] == "cases-json":
-                rows = _case_rows(report, spec.get("progress_metrics"), requested, preview_budget)
+                diagnostics = (layout_budget or layout.Budget()) if spec.get("layout_diagnostics") else None
+                rows = _case_rows(report, spec.get("progress_metrics"), requested, preview_budget, diagnostics)
             else:
                 bindings = (browser_cases or {}) if spec["format"] == "playwright-browser" else None
                 rows = _playwright_rows(report, requested, bindings, root, browser_hashes, preview_budget)

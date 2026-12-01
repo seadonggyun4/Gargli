@@ -744,12 +744,16 @@ class History:
                     return None
             return 'REQUEST_BUDGET'
 
-    def latest(self, lineage, contract_digest):
+    def latest(self, lineage, contract_digest, *, before=None):
         """Return the last reservation of the exact contract, including an unsettled one."""
         with closing(self._connect()) as db:
-            row = db.execute('''SELECT r.*,l.max_revisions FROM runs r JOIN lineages l ON r.lineage=l.id
-                                WHERE r.lineage=? AND r.contract_digest=? ORDER BY r.attempt DESC LIMIT 1''',
-                             (lineage, contract_digest)).fetchone()
+            query = '''SELECT r.*,l.max_revisions FROM runs r JOIN lineages l ON r.lineage=l.id
+                       WHERE r.lineage=? AND r.contract_digest=?'''
+            params = [lineage, contract_digest]
+            if before is not None:
+                query += ' AND r.attempt<?'
+                params.append(before)
+            row = db.execute(query + ' ORDER BY r.attempt DESC LIMIT 1', params).fetchone()
             if row is None:
                 return None
             run = dict(row)

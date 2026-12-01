@@ -35,6 +35,7 @@ class DesktopPackageTests(unittest.TestCase):
             "manifest.json": ROOT / "packaging/desktop/manifest.json",
             "scripts/launcher.py": ROOT / "packaging/desktop/launcher.py",
             "assets/icon.png": ROOT / "plugins/gargli/assets/icon.png",
+            "gargli/layout_probe.cjs": ROOT / "gargli/layout_probe.cjs",
             "LICENSE": ROOT / "LICENSE",
             "NOTICE": ROOT / "NOTICE",
         }

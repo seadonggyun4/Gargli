@@ -4,7 +4,7 @@ import base64
 from decimal import Decimal
 import math
 
-from . import png
+from . import layout, png
 from .adapters import CHECKER_FAULT_CODES
 
 
@@ -49,7 +49,28 @@ def _thumbnail_change(old, new):
     return None
 
 
-def describe(run, compared):
+def _unchanged_renders(run, previous, failed):
+    """Compare exact scored images in successive, settled submissions of the same contract."""
+    if (not previous or previous["state"] != "FINISHED" or previous["attempt"] + 1 != run["attempt"]
+            or previous["lineage"] != run["lineage"] or previous["contract_digest"] != run["contract_digest"]
+            or previous["input_digest"] == run["input_digest"] or not previous.get("result")
+            or previous["result"].get("issue") or previous["result"]["verdict"] != "CHANGES_REQUIRED"):
+        return []
+    prior = {row["id"]: row for row in previous["result"]["items"] if row["status"] == "FAIL"}
+    fields = ("version", "viewport", "case_id", "state_sha256", "basis_sha256", "reference_sha256", "current_sha256")
+    identical = []
+    for row in failed:
+        other = prior.get(row["id"])
+        if (row["status"] != "FAIL" or not other or (row["checker"], row["case"]) != (other["checker"], other["case"])):
+            continue
+        now, then = row.get("layout_evidence") or {}, other.get("layout_evidence") or {}
+        if now.get("source") == then.get("source") == "checker" and all(
+                now.get(k) is not None and now[k] == then.get(k) for k in fields):
+            identical.append(row["id"])
+    return identical
+
+
+def describe(run, compared, *, previous=None):
     result = run.get("result") or {}
     rows = result.get("items", [])
     prior = {i["id"]: i for i in (compared["result"]["items"] if compared else [])}
@@ -73,6 +94,18 @@ def describe(run, compared):
         "improved_items": progress.get("improved_items", []), "regressed_items": progress.get("regressed_items", []),
         "remaining_revisions": run["remaining_revisions"],
     }
+    if current and previous and (action == "revise" or reason == "NO_PROGRESS"):
+        identical = _unchanged_renders(run, previous, failed)
+        if identical:
+            guidance["unchanged_renders"] = {
+                "items": identical, "previous_submission": _run_ref(previous),
+                "observation": "The source snapshot changed. The scored screenshot bytes match the previous "
+                               "submission for these cases in the same state and viewport.",
+            }
+            if action == "revise":
+                guidance["unchanged_renders"]["next_inspection"] = (
+                    "Locate the observed boxes in the product. Trace a visible displacement through its layout "
+                    "ancestors and contributing siblings, including those outside the viewport.")
     if action == "stop":
         if reason == "CHECKER_REVIEW_REQUIRED":
             guidance["checker_errors"] = [
@@ -121,6 +154,12 @@ def describe(run, compared):
                     detail["location"]["changed_since_comparison"] = changed
         if item in regressed:
             detail["regressed_since_comparison"] = True
+        if "layout_evidence" in row:
+            detail["layout"] = layout.describe(row["layout_evidence"])
+        elif "layout_evidence_issue" in row:
+            detail["layout_evidence_issue"] = row["layout_evidence_issue"]
+        elif "layout_evidence_item_id" in row:
+            detail["layout_evidence_item_id"] = row["layout_evidence_item_id"]
         focus.append(detail)
     if progress.get("targeted_continuation") and "continuation_basis" in progress:
         guidance["continuation_basis"] = progress["continuation_basis"]

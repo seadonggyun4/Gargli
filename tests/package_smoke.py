@@ -20,12 +20,13 @@ def check_artifacts(repo, dist, wheel_dir):
     wheel, = wheel_dir.glob("*.whl")
     sdist, = dist.glob("*.tar.gz")
     pure_modules = {path.relative_to(repo).as_posix() for path in (repo / "gargli").rglob("*.py")}
+    payload = pure_modules | {"gargli/layout_probe.cjs"}
     with zipfile.ZipFile(wheel) as archive:
         members = archive.namelist()
         packaged = {name for name in members if ".dist-info/" not in name}
-        if packaged != pure_modules or not wheel.name.endswith("-py3-none-any.whl"):
-            raise ValueError("wheel payload differs from the pure Python package")
-        for name in pure_modules:
+        if packaged != payload or not wheel.name.endswith("-py3-none-any.whl"):
+            raise ValueError("wheel payload differs from the Python package and its checker helper")
+        for name in payload:
             if archive.read(name) != (repo / name).read_bytes():
                 raise ValueError(f"wheel module differs from the checkout: {name}")
         metadata, = [name for name in members if name.endswith(".dist-info/METADATA")]
@@ -56,12 +57,12 @@ def check_artifacts(repo, dist, wheel_dir):
                 raise ValueError(f"unexpected entry in source archive: {entry.name}")
             if entry.isfile():
                 source_files.add(relative.as_posix())
-                if relative.as_posix() in sample_files:
+                if relative.as_posix() in sample_files | payload:
                     if archive.extractfile(entry).read() != (repo / relative).read_bytes():
                         raise ValueError(f"source archive example has different bytes: {relative}")
     required = {"LICENSE", "NOTICE", "pyproject.toml", "setup.cfg", "README.md", "README.ko.md",
                 "docs/qa.md", "docs/mcp.md", "docs/progress-aware-repair.ko.md"}
-    if not (pure_modules | sample_files | required) <= source_files:
+    if not (payload | sample_files | required) <= source_files:
         raise ValueError("source distribution is missing package, notices, guides or examples")
     return wheel, sdist
 

@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 import os
 from pathlib import Path
 
-from . import checkpoints, guidance, inputs, progress
+from . import checkpoints, guidance, inputs, layout, progress
 from .adapters import ADAPTER_VERSION, CHECKER_FAULT_CODES, FORMATS, run_checker
 from .history import History, HistoryError
 from .visual import PreviewBudget
@@ -273,6 +273,7 @@ class Service:
         started = now()
         reports = {}
         preview_budget = PreviewBudget()
+        layout_budget = layout.Budget()
         uncertain = False
         change = None
         for key, selected in cases.items():
@@ -295,7 +296,7 @@ class Service:
                 break
             binary = frozen["criteria"]["programs"][key][0]
             reports[key] = run_checker({**spec, "argv": [binary, *spec["argv"][1:]]}, list(selected),
-                                       self.root, preview_budget=preview_budget, **browser_options)
+                                       self.root, preview_budget=preview_budget, layout_budget=layout_budget, **browser_options)
             if any(case["code"] in CHECKER_FAULT_CODES for case in reports[key]["cases"].values()):
                 reports[key]["receipt"]["checker_input_digest"] = checker_digest[key]
                 reports[key]["receipt"]["checker_review_files"] = sorted(spec.get("review_files", ()))
@@ -304,12 +305,18 @@ class Service:
                 break
         rows = []
         preview_owners = {}
+        layout_owners = {}
         for item in frozen["checklist"]["items"]:
             report = reports.get(item["checker"], {})
             observed = report.get("cases", {}).get(item["case"]) if item["id"] not in unsupported else None
             if observed is None:
                 code = unsupported.get(item["id"], "CASE_NOT_OBSERVED")
                 observed = {"status": "UNVERIFIED", "code": code, "observed": "", "evidence": ""}
+            if "layout_evidence" in observed:
+                owner = layout_owners.setdefault((item["checker"], item["case"]), item["id"])
+                if owner != item["id"]:
+                    observed = {k: v for k, v in observed.items() if k != "layout_evidence"}
+                    observed["layout_evidence_item_id"] = owner
             visual = observed.get("visual_evidence", {})
             if "previews" in visual:
                 case_key = item["checker"], item["case"]
@@ -386,7 +393,14 @@ class Service:
                 {k: v for k, v in f.items() if k != "required_input"} for f in result["feedback"]]}
         comparison_id = (result.get("progress") or {}).get("compared_to_run_id")
         compared = self.history.status(comparison_id) if comparison_id else None
-        return {"repair_guidance": guidance.describe(response, compared), **response}
+        previous = None
+        if (response["current_verdict"] == "CHANGES_REQUIRED"
+                and any(row.get("layout_evidence") for row in result.get("items", []))):
+            if compared and compared["attempt"] == run["attempt"] - 1:
+                previous = compared
+            else:
+                previous = self.history.latest(self.task, run["contract_digest"], before=run["attempt"])
+        return {"repair_guidance": guidance.describe(response, compared, previous=previous), **response}
 
     def recover_best(self, run_id, destination, *, candidate="best"):
         run = self.history.status(run_id)
