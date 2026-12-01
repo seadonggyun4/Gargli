@@ -14,3 +14,5 @@ python3 -I -B scripts/launcher.py select --client codex --config "/absolute/path
 The selection applies to that client's Gargli connections. Reconnect the plugin to load it. For separate simultaneous projects, start separate server processes with their own explicit `GARGLI_CONFIG` environment value. This override takes precedence over the saved selection. Keep the selection and config outside directories the product is allowed to edit.
 
 To disconnect the saved project, run `python3 -I -B scripts/launcher.py clear --client codex` from the plugin root. An environment-selected project is detached by removing the variable from the server configuration and reconnecting. Installation and setup never run project checks.
+
+For automatic QA in a Codex implementation project, the pinned runtime also provides `gargli-codex-hook`. After registering the checklist, use its exact contract digest and this selected config to configure and trust a project-scoped Stop hook. Apply hook settings only when the operator requests automatic QA for that project. [Codex Stop hook setup](https://github.com/seadonggyun4/Gargli/blob/v0.4.0/docs/mcp.md#codex-stop-hook)
