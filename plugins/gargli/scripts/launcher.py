@@ -1,4 +1,4 @@
-"""Bind the Styxis plugin to one explicitly selected Gargli configuration."""
+"""Bind the Gargli plugin to one explicitly selected Gargli configuration."""
 
 import argparse
 import os

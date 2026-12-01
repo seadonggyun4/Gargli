@@ -4,7 +4,7 @@ Gargli exposes the CLI's local QA service over stdio. Select a project and regis
 
 ## Install and select a project
 
-In Codex, install `gargli@styxis-plugin` from the Styxis marketplace. Follow the plugin’s `gargli-setup` instructions to select the absolute path of the operator’s `gargli.json`. The plugin uses uv and Python 3.11 or newer. Its first start needs access to the pinned Gargli source. [Styxis installation guide](https://github.com/seadonggyun4/styxis-plugin#install)
+In Codex, install `gargli@vero-mcp` from the vero-mcp marketplace. Follow the plugin’s `gargli-setup` instructions to select the absolute path of the operator’s `gargli.json`. The plugin uses uv and Python 3.11 or newer. Its first start needs access to the pinned Gargli source. [vero-mcp installation guide](https://github.com/seadonggyun4/vero-mcp#install)
 
 For Claude Desktop Chat on macOS, open the Gargli MCPB linked in the same guide. In the extension settings, choose the operator's `gargli.json`. The bundle includes the Gargli server and runs it with Python 3.11 or newer. For a repair loop, give the conversation a separate editor for the chosen product.
 
@@ -46,9 +46,9 @@ For the login example, a single request can be “Check the two login cases with
 
 ## Codex Stop hook
 
-Styxis Gargli 0.4.0 includes the MCP service and the optional Codex Stop hook in the same pinned Python environment. Select the reviewed project with the plugin’s `gargli-setup` instructions. In that project, use `gargli_register` once to register the agreed checklist and keep its returned contract digest.
+Gargli 0.4.0 includes the MCP service and the optional Codex Stop hook in the same pinned Python environment. Select the reviewed project with the plugin’s `gargli-setup` instructions. In that project, use `gargli_register` once to register the agreed checklist and keep its returned contract digest.
 
-The hook runs from trusted project settings. For the Styxis installation, replace the absolute paths and contract placeholder in the example below. Use the full path of the installed Gargli plugin directory containing its `uv.lock`, and the same `gargli.json` selected for the MCP. If you installed Gargli into a dedicated Python environment instead, replace the quoted uv invocation through `gargli-codex-hook` with that environment's absolute `bin/gargli-codex-hook` path. Store the hook in the trusted project’s `.codex/hooks.json`.
+The hook runs from trusted project settings. For the vero-mcp installation, replace the absolute paths and contract placeholder in the example below. Use the full path of the installed Gargli plugin directory containing its `uv.lock`, and the same `gargli.json` selected for the MCP. If you installed Gargli into a dedicated Python environment instead, replace the quoted uv invocation through `gargli-codex-hook` with that environment's absolute `bin/gargli-codex-hook` path. Store the hook in the trusted project’s `.codex/hooks.json`.
 
 ```json
 {
@@ -71,13 +71,13 @@ Review and trust the exact hook in Codex using `/hooks`. Open the implementation
 | Codex CLI | One request and five Gargli calls. Codex corrected the login response and verified both cases under the original contract. |
 | Claude Desktop Chat | One request, five Gargli calls and two editor calls (read and replace). Claude corrected the free-shipping boundary and verified all three cases under the original contract. Desktop asked for seven one-time tool approvals. No follow-up user message was needed. |
 
-P5 covers Codex and regular chats in Claude Desktop on macOS. Each client needs its own evidence from the public Styxis package for installation, tool discovery, a one-request repair loop, update and recovery. The Desktop check uses the MCPB and an editor scoped to the test product. Record any host approval prompts separately from follow-up user messages.
+P5 covers Codex and regular chats in Claude Desktop on macOS. Each client needs its own evidence from the public Gargli package for installation, tool discovery, a one-request repair loop, update and recovery. The Desktop check uses the MCPB and an editor scoped to the test product. Record any host approval prompts separately from follow-up user messages.
 
-The Styxis catalog also publishes Claude Code metadata. An earlier CLI pilot listed the three tools. Claude Code is outside Gargli’s planned client support, and its results do not count toward Desktop acceptance.
+The vero-mcp catalog also publishes Claude Code metadata. An earlier CLI pilot listed the three tools. Claude Code is outside Gargli’s planned client support, and its results do not count toward Desktop acceptance.
 
 ## P5 verification in Codex
 
-On December 1, 2026, the Codex CLI app-server bundled with the macOS desktop application (`0.171.0-alpha.13.2`) used the enabled `gargli@styxis-plugin` 0.3.0 in the user's default profile. All 12 published plugin files matched the [Styxis inventory](https://github.com/seadonggyun4/styxis-plugin/blob/7216a0218535f3660392eca7253f00eb15bb1a62/release.json). All nine installed Python source modules matched the [engine commit in the uv lockfile](https://github.com/seadonggyun4/Gargli/tree/648c51c2ff53a8ace18e2ab2cd0e00c665b20516/gargli).
+On December 1, 2026, the Codex CLI app-server bundled with the macOS desktop application (`0.171.0-alpha.13.2`) used the public Gargli 0.3.0 plugin before the catalog rename in the user's default profile. All 12 published plugin files matched the [archived 0.3.0 catalog inventory](https://github.com/seadonggyun4/vero-mcp/blob/7216a0218535f3660392eca7253f00eb15bb1a62/release.json). All nine installed Python source modules matched the [engine commit in the uv lockfile](https://github.com/seadonggyun4/Gargli/tree/648c51c2ff53a8ace18e2ab2cd0e00c665b20516/gargli).
 
 The test selected one synthetic login project through the installed launcher's `select --client codex --config` command. An earlier discovery check returned all three tool names with no saved project. On this host, putting `GARGLI_CONFIG` in the parent environment did not select it for the plugin process. Use the setup skill to select the project and open a new connection. A read-only `gargli_status({})` can check the selection before registering work.
 
@@ -87,7 +87,7 @@ The test selected one synthetic login project through the installed launcher's `
 | Edit and resubmit | Codex changed one line in the product response table, obtained the new snapshot and submitted it under the original contract. Both valid credentials (200 with cookie) and invalid credentials (401 without cookie) passed. |
 | Read the final run | `gargli_status` returned a current `PASSED`. The five completed MCP calls all carried the published plugin ID. The host recorded three one-time approvals. |
 
-**Recovery on the default profile.** The official Codex CLI removed Gargli and reinstalled public 0.3.0 from Styxis. A fresh app-server connection listed the three tools and read the same final run as `PASSED`. Both QA runs, their history digest and other plugin settings were preserved. The test cleared its own temporary project selection, returning the enabled plugin to its previous unselected state.
+**Recovery on the default profile.** The official Codex CLI removed Gargli and reinstalled the public 0.3.0 plugin. A fresh app-server connection listed the three tools and read the same final run as `PASSED`. Both QA runs, their history digest and other plugin settings were preserved. The test cleared its own temporary project selection, returning the enabled plugin to its previous unselected state.
 
 **Version change on an isolated profile.** Codex CLI 0.141.0 installed public 0.3.0, a local `0.3.1-p5fixture.1` test package with the same engine, then public 0.3.0 again. With the project's checker pinned to a stable absolute path, the previous run remained `CHANGES_REQUIRED` throughout the switch. Only a product correction and a new submission earned `PASSED`. With a checker named only `python3`, uv resolved the command inside each version's plugin environment. Gargli returned `BLOCKED / CHECKER_CHANGE_REVIEW_REQUIRED` when the invocation path changed. For a long-lived baseline, select a stable project-managed checker path before registration. Review subsequent changes to that checker.
 
@@ -95,7 +95,7 @@ The live model evidence covers the CLI app-server. The graphical Codex Desktop c
 
 ## P5 verification in Claude Desktop Chat
 
-On December 1, 2026, a regular macOS Claude Desktop chat used the public Styxis MCPB for Gargli 0.3.0. The archive SHA-256 was `7405fd1a57935cb4a5012054af9c1031cf5674b5fe972415df76e4d5ac5f2db2`. All 14 installed files matched the archive. [Styxis release inventory](https://github.com/seadonggyun4/styxis-plugin/blob/7216a0218535f3660392eca7253f00eb15bb1a62/release.json) · [Gargli 0.3.0 release](https://github.com/seadonggyun4/Gargli/releases/tag/v0.3.0)
+On December 1, 2026, a regular macOS Claude Desktop chat used the public MCPB for Gargli 0.3.0. The archive SHA-256 was `7405fd1a57935cb4a5012054af9c1031cf5674b5fe972415df76e4d5ac5f2db2`. All 14 installed files matched the archive. [archived 0.3.0 catalog inventory](https://github.com/seadonggyun4/vero-mcp/blob/7216a0218535f3660392eca7253f00eb15bb1a62/release.json) · [Gargli 0.3.0 release](https://github.com/seadonggyun4/Gargli/releases/tag/v0.3.0)
 
 One user request produced five Gargli calls and two calls to a separate fixture editor (one read and one edit). The first submission returned `CHANGES_REQUIRED`. The editor changed the product’s shipping rule, and Claude submitted the new snapshot under the original contract. The final lookup by run ID returned a current `PASSED` for all three cases. The number of host approval prompts was not measured.
 

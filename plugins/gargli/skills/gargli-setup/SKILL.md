@@ -1,6 +1,6 @@
 ---
 name: gargli-setup
-description: Select or clear the trusted local QA configuration for the Gargli Codex or Claude Code plugin installed from Styxis. Use for setup or changing projects.
+description: Select or clear the trusted local QA configuration for the Gargli Codex or Claude Code plugin installed from vero-mcp. Use for setup or changing projects.
 ---
 
 Gargli exposes `gargli_register`, `gargli_submit`, and `gargli_status`. A submission may execute the checkers in the selected file with the client's local privileges. Before setting up a project, confirm the client and the operator's explicit choice of an absolute path to a trusted Gargli configuration. Review its target, baseline, working directory, and checker commands with the operator if needed.
@@ -15,4 +15,4 @@ The selection applies to that client's Gargli connections. Reconnect the plugin 
 
 To disconnect the saved project, run `python3 -I -B scripts/launcher.py clear --client codex` from the plugin root. An environment-selected project is detached by removing the variable from the server configuration and reconnecting. Installation and setup never run project checks.
 
-For automatic QA in a Codex implementation project, the pinned runtime also provides `gargli-codex-hook`. After registering the checklist, use its exact contract digest and this selected config to configure and trust a project-scoped Stop hook. Apply hook settings only when the operator requests automatic QA for that project. [Codex Stop hook setup](https://github.com/seadonggyun4/Gargli/blob/v0.4.0/docs/mcp.md#codex-stop-hook)
+For automatic QA in a Codex implementation project, the pinned runtime also provides `gargli-codex-hook`. After registering the checklist, use its exact contract digest and this selected config to configure and trust a project-scoped Stop hook. Apply hook settings only when the operator requests automatic QA for that project. [Codex Stop hook setup](https://github.com/seadonggyun4/Gargli/blob/main/docs/mcp.md#codex-stop-hook)

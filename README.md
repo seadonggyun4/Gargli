@@ -70,7 +70,7 @@ Both builds opened all 16 screen states. A visual check allowed up to 1% changed
 
 ## Getting started
 
-Install Gargli through Styxis. In Codex, select `gargli@styxis-plugin`. For a regular chat in Claude Desktop on macOS, open the Gargli desktop extension (MCPB) and select your project configuration. [Styxis installation guide](https://github.com/seadonggyun4/styxis-plugin#install)
+Install Gargli from the vero-mcp catalog. In Codex, select `gargli@vero-mcp`. For a regular chat in Claude Desktop on macOS, open the Gargli desktop extension (MCPB) and select your project configuration. [vero-mcp installation guide](https://github.com/seadonggyun4/vero-mcp#install)
 
 To try the CLI, run these commands from the checkout on macOS or Linux with Python 3.11 or later.
 

@@ -192,16 +192,16 @@ Codex / Claude
 | P2 Python QA MVP | 공통 피드백, SQLite 이력, 기준·대상 변경 검사 | 정상·실패·누락·변경 구분, 수정 횟수 제한 |
 | P3 자동 수정 루프 | MCP 세 도구와 클라이언트 지침 | Codex CLI와 Claude Desktop 일반 채팅에서 한 요청 안에 실패 확인·수정·재검수 |
 | P4 브라우저 QA | 등록한 화면·상태·뷰포트 검사, 선택적 기준 PNG 비교 | 실제 브라우저의 동작·화면 결함 검출 및 API 전용 회귀 |
-| P5 상시 설치 | Styxis의 Codex 플러그인·Claude Desktop MCPB, 버전·지문, 업데이트와 복구 절차 | 클라이언트별 공개판에서 검수 루프와 현재 판정 조회, 설치 복구 후 이력 보존 |
+| P5 상시 설치 | vero-mcp의 Codex 플러그인·Claude Desktop MCPB, 버전·지문, 업데이트와 복구 절차 | 클라이언트별 공개판에서 검수 루프와 현재 판정 조회, 설치 복구 후 이력 보존 |
 | P6 퍼블리싱 비교 실험 (위치 피드백 3회 검증) | 같은 에이전트가 같은 HTML 시안을 Gargli 사용·미사용 조건에서 각각 퍼블리싱한 산출물 | 두 조건에 동일한 항목과 관측 방법을 적용한 비교 기록 |
 
-P5의 설치 진입점은 Styxis다. Codex는 `gargli@styxis-plugin`을 설치하고, macOS용 Claude Desktop 일반 채팅은 카탈로그에 연결된 MCPB를 설치한다.
+P5의 설치 진입점은 vero-mcp다. Codex는 `gargli@vero-mcp`을 설치하고, macOS용 Claude Desktop 일반 채팅은 카탈로그에 연결된 MCPB를 설치한다.
 
 P3의 Codex CLI 검증에서는 로그인 응답 결함을 수정해 2개 항목이 통과했다. Claude Desktop Chat에서는 무료 배송 경계값을 수정해 3개 항목이 통과했다. 두 모델 모두 추가 사용자 메시지 없이 동일 계약과 새 대상 스냅샷으로 재제출한 뒤 현재 판정 `PASSED`를 조회했다. Claude Desktop은 Gargli 5회와 격리 편집 도구 2회에 대해 일회성 사용 승인 7회를 받았다.
 
 P4의 macOS Chromium 격리 회귀에서는 초기 버튼과 클릭 후 화면을 검사했다. 접근성 이름과 색상을 바꾼 제품에서 동작·시각 항목이 각각 실패했고, 제품만 복구한 뒤 같은 계약에서 3개 항목이 모두 통과했다. 기준 PNG 변경은 실행 전에 차단했다. API 전용 회귀는 브라우저 호출 0회였다. P3 로그인·배송비 시나리오는 새 임시 프로젝트에서 자동 회귀로 검증했다. P4에서는 Codex·Claude의 실제 모델 대화를 다시 실행하지 않았다.
 
-Claude 쪽 P5 증거는 macOS용 Claude Desktop 일반 채팅에서 수집한다. 공개 MCPB로 연결한 Gargli와 격리 제품 전용 편집 도구를 사용해 같은 대화에서 수정·재검수를 확인하고, 도구 사용 승인 횟수와 추가 사용자 프롬프트 수를 따로 기록한다. Styxis에는 Claude Code용 메타데이터도 있다. Claude Code는 Gargli의 지원·개발 계획에서 제외하며, CLI의 과거 측정값을 Desktop 완료 근거에 합산하지 않는다.
+Claude 쪽 P5 증거는 macOS용 Claude Desktop 일반 채팅에서 수집한다. 공개 MCPB로 연결한 Gargli와 격리 제품 전용 편집 도구를 사용해 같은 대화에서 수정·재검수를 확인하고, 도구 사용 승인 횟수와 추가 사용자 프롬프트 수를 따로 기록한다. vero-mcp에는 Claude Code용 메타데이터도 있다. Claude Code는 Gargli의 지원·개발 계획에서 제외하며, CLI의 과거 측정값을 Desktop 완료 근거에 합산하지 않는다.
 
 P5에서는 공개 MCPB 0.3.0을 설치한 Claude Desktop 일반 채팅에서 요청 한 번으로 배송비 결함을 수정했다. 5,000센트 주문의 배송비가 300센트에서 0센트로 바뀌었고, 같은 계약으로 새 실행을 조회해 세 항목의 현재 판정 `PASSED`를 확인했다. [공개판 실대화·업데이트 검증 기록](mcp.md#p5-verification-in-claude-desktop-chat)
 

@@ -70,7 +70,7 @@ Gargli 사용 조건의 첫 제출은 **18/36**이었습니다. 이후 Codex는 
 
 ## 시작하기
 
-Styxis에서 Gargli를 설치합니다. Codex에서는 `gargli@styxis-plugin`을 선택하세요. macOS용 Claude Desktop의 일반 채팅에서 사용하려면 Gargli 확장 파일(MCPB)을 열고 프로젝트 설정 파일을 선택하세요. [Styxis 설치 안내](https://github.com/seadonggyun4/styxis-plugin#install)
+vero-mcp 카탈로그에서 Gargli를 설치합니다. Codex에서는 `gargli@vero-mcp`을 선택하세요. macOS용 Claude Desktop의 일반 채팅에서 사용하려면 Gargli 확장 파일(MCPB)을 열고 프로젝트 설정 파일을 선택하세요. [vero-mcp 설치 안내](https://github.com/seadonggyun4/vero-mcp#install)
 
 macOS 또는 Linux에서 Python 3.11 이상으로 시작합니다. 저장소 루트에서 다음 두 명령을 실행하면 예제 기준을 등록하고 현재 코드의 해시를 얻습니다.
 
