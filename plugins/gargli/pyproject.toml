@@ -5,4 +5,4 @@ requires-python = ">=3.11"
 dependencies = ["gargli==0.8.0"]
 
 [tool.uv.sources]
-gargli = { git = "https://github.com/seadonggyun4/Gargli.git", rev = "ed66eaf3b85fe21ee87268d250542daf54a2e383" }
+gargli = { git = "https://github.com/seadonggyun4/Gargli.git", rev = "c3276617c2eb3ed5f9a88f09b1e09c71cde9a5c3" }
