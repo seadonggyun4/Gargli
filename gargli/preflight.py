@@ -10,6 +10,7 @@ import stat
 from tempfile import TemporaryDirectory
 
 from . import inputs
+from .adapters import expected_service_identity
 from .history import HistoryError
 from .service import Service
 
@@ -146,9 +147,10 @@ def _prerequisites(spec, requirements, observation, environment, snapshot):
         return ["ITEM_EVIDENCE_INVALID"]
     issues = []
     if spec.get("target_mode") == "external-service":
-        binding = spec.get("service_binding", {})
-        expected = dict(service=binding.get("service"), deployment=binding.get("deployment"),
-                        environment=binding.get("environment", environment), snapshot=snapshot)
+        binding = spec.get("service_binding")
+        expected = expected_service_identity(binding, snapshot) if binding else {}
+        # Offline observations also require a scoped environment for legacy bindings.
+        expected.setdefault("environment", environment)
         if not binding or observation.get("service_identity") != expected:
             issues.append("SERVICE_SCOPE_UNVERIFIED")
     if "role" in requirements:
@@ -186,7 +188,7 @@ _HINTS = {
     "EVIDENCE_PATH_UNSAFE": "Select an unlinked operator evidence file outside the QA inputs.",
     "EVIDENCE_STALE": "Refresh the scoped operator attestation with current observation and expiry times.",
     "EVIDENCE_SCOPE_MISMATCH": "Obtain evidence for this task, contract and submitted snapshot.",
-    "SERVICE_SCOPE_UNVERIFIED": "Verify the service, environment and release in the trusted observation.",
+    "SERVICE_SCOPE_UNVERIFIED": "Verify the service, environment, release and any selected instance in the trusted observation.",
     "ROLE_MISMATCH": "Review the observed account role for this item.",
     "JURISDICTION_MISMATCH": "Review the observed account jurisdiction for this item.",
     "FIXTURE_NOT_ISOLATED_SYNTHETIC": "Confirm that the fixture is both synthetic and isolated.",

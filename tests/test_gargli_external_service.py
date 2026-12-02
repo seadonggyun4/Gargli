@@ -82,7 +82,7 @@ class FixtureHandler(BaseHTTPRequestHandler):
         pass
 
 
-class ExternalServiceTests(unittest.TestCase):
+class ExternalServiceFixture:
     def setUp(self):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -140,6 +140,8 @@ class ExternalServiceTests(unittest.TestCase):
     def statuses(run):
         return [row["status"] for row in run["result"]["items"]]
 
+
+class ExternalServiceTests(ExternalServiceFixture, unittest.TestCase):
     def test_stable_pass_reserved_once_and_offline_readback(self):
         registration = self.prepare()
         budget = registration["time_budget"]

@@ -119,6 +119,8 @@ Serve the generated `identity.json` envelope from metadata tied to that release.
 
 Set `service_binding.environment` to the same name. The probe envelope and case identity now contain the four fields `service`, `environment`, `deployment` and `snapshot`. The existing three-field 0.7.0 contract still applies to bindings without an environment. In an environment-bound run, missing evidence yields `SERVICE_SNAPSHOT_UNVERIFIED`, conflicting identity yields `SERVICE_SNAPSHOT_MISMATCH`, and an observed switch of deployment in the same service and environment during a check yields `SERVICE_SNAPSHOT_CHANGED`.
 
+For Docker Compose builds delivered and run on a local engine, use the [registry-free Compose workflow](compose.md). It verifies an image configuration and container instance, including restarts.
+
 ### Keep the records on the QA workstation
 
 Store run history, build captures and exports on the operator's workstation. The MCP server keeps its existing SQLite history at `.gargli/history.db` beside the selected local `gargli.json`. When the configuration and product checkout are in different directories, the configuration's `root` can point to the checkout. Keep using the same configuration and database for an existing task. The CLI's global `--state` selects an existing history at a custom path.

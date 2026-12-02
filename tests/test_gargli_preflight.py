@@ -260,3 +260,24 @@ class PreflightTests(unittest.TestCase):
             report = self.inspect()
         self.assertFalse(report["ready"])
         self.assertEqual(report["issues"], ["TARGET_CHANGED"])
+
+    def test_compose_attestation_requires_exact_instance_and_image_kind_before_qa(self):
+        self.binding.update(deployment_kind="docker-compose-image-config", instance="1" * 64, environment="dev")
+        self.register()
+        identity = dict(self.identity, deployment_kind=self.binding["deployment_kind"], instance=self.binding["instance"])
+        before = self.history_files()
+        for observed, ready in (
+                (identity, True),
+                (self.identity, False),
+                (dict(identity, instance="f" * 64), False),
+                (dict(identity, deployment_kind="wrong"), False),
+                ({key: value for key, value in identity.items() if key != "snapshot"}, False)):
+            with self.subTest(observed=observed):
+                self.evidence["items"]["business"]["service_identity"] = observed
+                put(self.evid, self.evidence)
+                report = self.inspect()
+                self.assertEqual(report["ready"], ready)
+                self.assertEqual(report["items"][0]["issues"], [] if ready else ["SERVICE_SCOPE_UNVERIFIED"])
+                self.assertTrue(report["items"][1]["ready"])
+                self.assertEqual(report["budget"]["seconds"]["required"], 26)
+                self.assertEqual(before, self.history_files())

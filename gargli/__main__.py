@@ -3,7 +3,7 @@ import json
 from pathlib import Path
 import sqlite3
 
-from . import deployment
+from . import compose, deployment
 from .inputs import load
 from .preflight import inspect_readiness
 from .service import Service
@@ -21,6 +21,7 @@ def main(argv=None):
             cmd.add_argument("--previous", required=True)
             cmd.add_argument("--reason", required=True, help="operator's scope or checker change")
     deployment.add_commands(commands)
+    compose.add_commands(commands)
     commands.add_parser("preflight", help="inspect registered checker readiness, reviewed prerequisites and budget")
     commands.add_parser("snapshot")
     commands.add_parser("time-budget", help="inspect the task's reserved seconds, next plan and change history")
@@ -56,6 +57,9 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         state = args.state or args.config.parent / ".gargli" / "history.db"
+        if args.action in ("compose-bind", "compose-observe"):
+            print(json.dumps(compose.run(args), indent=2))
+            return 0
         if args.action in ("build-capture", "deployment-bind"):
             print(json.dumps(deployment.run(args), indent=2))
             return 0

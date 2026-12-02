@@ -43,7 +43,7 @@ flowchart TD
 
 ## Gargli 0.8.0 · Build evidence and submission readiness
 
-Build jobs can link the selected source snapshot to the digest of a deployed image or static bundle. Before submitting, inspect checker availability, account role and jurisdiction, isolated synthetic fixtures and the remaining reservation budget per checklist. Preflight runs no checker and spends no budget. Build records and official run exports can stay in the local QA project. [Local records](docs/qa.md#keep-the-records-on-the-qa-workstation) · [Build integration](docs/qa.md#record-the-source-used-by-a-deployment) · [Preflight](docs/qa.md#inspect-readiness-before-submission)
+Build jobs can link the selected source snapshot to the digest of a deployed image or static bundle. Before submitting, inspect checker availability, account role and jurisdiction, isolated synthetic fixtures and the remaining reservation budget per checklist. Preflight runs no checker and spends no budget. Build records and official run exports can stay in the local QA project. [Registry-free Docker Compose](docs/compose.md) · [Local records](docs/qa.md#keep-the-records-on-the-qa-workstation) · [Build integration](docs/qa.md#record-the-source-used-by-a-deployment) · [Preflight](docs/qa.md#inspect-readiness-before-submission)
 
 ## Gargli 0.7.0 · Checking an external deployment
 

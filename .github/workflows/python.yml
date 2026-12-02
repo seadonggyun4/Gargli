@@ -45,6 +45,12 @@ jobs:
         env:
           GARGLI_PLAYWRIGHT_CLI: ${{ github.workspace }}/examples/browser/node_modules/playwright/cli.js
         run: python -m unittest discover -s tests -v
+      - name: Verify registry-free Docker Compose response and restart provenance
+        if: runner.os == 'Linux'
+        timeout-minutes: 8
+        env:
+          GARGLI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: python tests/compose_smoke.py
       - name: Build pure Python artifacts and exercise installed CLI and MCP
         run: |
           python -m pip install build

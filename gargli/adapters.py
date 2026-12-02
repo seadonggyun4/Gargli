@@ -25,6 +25,7 @@ ADAPTER_VERSION = 1
 FORMATS = {"cases-json", "playwright-json", "playwright-browser"}
 OUTPUT_LIMIT = 4 * 1024 * 1024  # Combined stdout and stderr, before parsing.
 IDENTITY_OUTPUT_LIMIT = 4096
+COMPOSE_IMAGE_KIND = "docker-compose-image-config"
 SERVICE_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
 OBSERVATION_LIMIT = 2048
@@ -60,8 +61,14 @@ def validate_checker(spec):
         binding = spec["service_binding"]
         if (spec.get("target_mode") != "external-service" or spec["format"] != "cases-json"
                 or not isinstance(binding, dict)
-                or set(binding) - {"environment"} != {"service", "deployment", "probe_timeout_seconds"}):
+                or not {"service", "deployment", "probe_timeout_seconds"} <= binding.keys()):
             raise ValueError("service_binding requires a cases-json external-service checker and exact identity fields")
+        optional = binding.keys() - {"service", "deployment", "probe_timeout_seconds"}
+        if optional not in (set(), {"environment"}, {"environment", "deployment_kind", "instance"}):
+            raise ValueError("Compose service_binding needs environment, deployment_kind and instance together")
+        if "deployment_kind" in binding and (binding["deployment_kind"] != COMPOSE_IMAGE_KIND
+                                              or not _matches(SHA256, binding["instance"])):
+            raise ValueError("Compose service_binding needs docker-compose-image-config and an instance SHA-256")
         if not _matches(SERVICE_NAME, binding["service"]) or not _matches(SHA256, binding["deployment"]):
             raise ValueError("service_binding needs a service identifier and an immutable lowercase SHA-256 deployment")
         if "environment" in binding and not _matches(SERVICE_NAME, binding["environment"]):
@@ -167,11 +174,23 @@ def _parse_report(data):
     return json.loads(data.decode("utf-8"), object_pairs_hook=_unique_fields, parse_constant=_reject_constant)
 
 
+def expected_service_identity(binding, snapshot):
+    """Project only identity fields from a validated binding and the submitted inventory."""
+    identity = {"service": binding["service"], "deployment": binding["deployment"], "snapshot": snapshot}
+    for key in ("environment", "deployment_kind", "instance"):
+        if key in binding:
+            identity[key] = binding[key]
+    return identity
+
+
 def _identity_observation(value, expected):
     if (not isinstance(value, dict) or value.keys() != expected.keys()
             or not _matches(SERVICE_NAME, value["service"])
-            or not _matches(SHA256, value["deployment"]) or not _matches(SHA256, value["snapshot"])
-            or ("environment" in expected and not _matches(SERVICE_NAME, value["environment"]))):
+            or not _matches(SHA256, value["deployment"])
+            or ("snapshot" in expected and not _matches(SHA256, value["snapshot"]))
+            or ("environment" in expected and not _matches(SERVICE_NAME, value["environment"]))
+            or ("deployment_kind" in expected and (value["deployment_kind"] != COMPOSE_IMAGE_KIND
+                                                   or not _matches(SHA256, value["instance"])))):
         return {"reason": "INVALID_IDENTITY", "identity": None}
     if value == expected:
         return {"reason": "VERIFIED", "identity": expected}
@@ -192,8 +211,12 @@ def _binding_issue(expected, observation, *, after=False):
         return "SERVICE_SNAPSHOT_UNVERIFIED"
     if "environment" not in expected:
         return "SERVICE_SNAPSHOT_CHANGED" if after else "SERVICE_SNAPSHOT_UNVERIFIED"
-    if after and observation["identity"] is not None and "deployment" in observation["mismatched_fields"]:
-        return "SERVICE_SNAPSHOT_CHANGED"
+    mismatches = observation["mismatched_fields"]
+    if after and "service" not in mismatches and "environment" not in mismatches:
+        if "deployment" in mismatches:
+            return "SERVICE_SNAPSHOT_CHANGED"
+        if "instance" in mismatches:
+            return "SERVICE_SNAPSHOT_INSTANCE_CHANGED"
     return "SERVICE_SNAPSHOT_MISMATCH"
 
 
@@ -208,6 +231,15 @@ def _probe_service(spec, root, expected):
         report = _parse_report(buffers["stdout"])
     except (ValueError, RecursionError):
         report = None
+    if isinstance(report, dict) and set(report) == {"service_observation"} and "deployment_kind" in expected:
+        # Daemon observations can detect a replacement without provenance for its
+        # source. They cannot authenticate any snapshot, including the expected one.
+        without_snapshot = {key: value for key, value in expected.items() if key != "snapshot"}
+        audit = _identity_observation(report["service_observation"], without_snapshot)
+        audit["observation"], audit["identity"] = audit["identity"], None
+        if audit["reason"] == "VERIFIED":
+            audit["reason"] = "SNAPSHOT_UNAVAILABLE"
+        return audit
     value = report["service_identity"] if isinstance(report, dict) and set(report) == {"service_identity"} else None
     return _identity_observation(value, expected)
 
@@ -218,10 +250,7 @@ def _external_execution(spec, root, snapshot, buffers, guard):
     audit = {"expected": None, "before": None, "after": None}
     if binding is None or not _matches(SHA256, snapshot):
         return None, "SERVICE_SNAPSHOT_UNVERIFIED", audit
-    audit["expected"] = expected = {"service": binding["service"], "deployment": binding["deployment"],
-                                    "snapshot": snapshot}
-    if "environment" in binding:
-        expected["environment"] = binding["environment"]
+    audit["expected"] = expected = expected_service_identity(binding, snapshot)
     audit["before"] = before = _probe_service(spec, root, expected)
     if before["reason"] != "VERIFIED":
         reason = "OUTCOME_UNKNOWN" if before["reason"] == "OUTCOME_UNKNOWN" else _binding_issue(expected, before)
@@ -279,7 +308,12 @@ def _case_rows(report, definitions, requested, preview_budget, layout_budget, ex
         unbound = service_issue
         attribution = {}
         if expected_identity is not None:
-            identity = _identity_observation(row.get("service_identity"), expected_identity)
+            value = row.get("service_identity")
+            if "deployment_kind" in expected_identity and "service_observation" in row:
+                # Partial daemon observations are probe-only. A mixed report
+                # cannot attribute this business response to one instance.
+                value = None
+            identity = _identity_observation(value, expected_identity)
             unbound = unbound or _binding_issue(expected_identity, identity)
             if "environment" in expected_identity:
                 attribution = {"service_attribution": identity}

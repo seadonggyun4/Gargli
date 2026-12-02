@@ -43,7 +43,7 @@ flowchart TD
 
 ## Gargli 0.8.0 · 빌드 기록과 검수 사전점검
 
-빌드 파이프라인에서 검수 대상 소스의 스냅숏을 기록하고, 배포한 이미지나 정적 사이트 번들의 SHA-256과 연결할 수 있습니다. 제출 전에는 검사기, 계정 역할·관할, 격리된 합성 자료와 남은 예산을 항목별로 확인할 수 있습니다. 사전점검은 검사기를 실행하거나 예산을 예약하지 않습니다. 빌드 기록과 공식 결과는 검수자의 로컬 프로젝트에 보관할 수 있습니다. [로컬 기록](docs/qa.md#keep-the-records-on-the-qa-workstation) · [빌드·배포 연결](docs/qa.md#record-the-source-used-by-a-deployment) · [사전점검](docs/qa.md#inspect-readiness-before-submission)
+빌드 파이프라인에서 검수 대상 소스의 스냅숏을 기록하고, 배포한 이미지나 정적 사이트 번들의 SHA-256과 연결할 수 있습니다. 제출 전에는 검사기, 계정 역할·관할, 격리된 합성 자료와 남은 예산을 항목별로 확인할 수 있습니다. 사전점검은 검사기를 실행하거나 예산을 예약하지 않습니다. 빌드 기록과 공식 결과는 검수자의 로컬 프로젝트에 보관할 수 있습니다. [레지스트리 없는 Docker Compose](docs/compose.md) · [로컬 기록](docs/qa.md#keep-the-records-on-the-qa-workstation) · [빌드·배포 연결](docs/qa.md#record-the-source-used-by-a-deployment) · [사전점검](docs/qa.md#inspect-readiness-before-submission)
 
 ## Gargli 0.7.0 · 외부 배포본 검수
 

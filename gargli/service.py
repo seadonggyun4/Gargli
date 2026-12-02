@@ -91,10 +91,14 @@ class Service:
         # Enabling its execution requires a new registration under explicit review.
         if any(spec["format"] == "playwright-browser" for spec in self.specs.values()):
             criteria["browser_adapter_version"] = 1
-        if any("service_binding" in spec for spec in self.specs.values()):
-            criteria["service_binding_version"] = (
-                2 if any("environment" in spec.get("service_binding", {}) for spec in self.specs.values()) else 1
-            )
+        bindings = [spec["service_binding"] for spec in self.specs.values() if "service_binding" in spec]
+        if bindings:
+            if any("deployment_kind" in binding for binding in bindings):
+                criteria["service_binding_version"] = 3
+            elif any("environment" in binding for binding in bindings):
+                criteria["service_binding_version"] = 2
+            else:
+                criteria["service_binding_version"] = 1
         # Reuse the frozen baseline read. Only inputs to the implicated command
         # (not other baselines or version labels) can release a checker review.
         for key, files in checker_files.items():

@@ -99,6 +99,10 @@ class ToolFlowTests(unittest.TestCase):
             tools.call("gargli_register", {"checklist": changed})
         with self.assertRaises(ValueError):
             tools.call("gargli_status", {"run_id": "a", "request_id": "b"})
+        for query in ({"preflight": False}, {"preflight": 1}, {"preflight": True, "run_id": "existing"},
+                      {"preflight": True, "evidence_file": "another-project.json"}):
+            with self.subTest(query=query), self.assertRaises(ValueError):
+                tools.call("gargli_status", query)
         with self.assertRaises(ValueError):
             tools.call("gargli_submit", {"contract": "x", "snapshot": "y", "request_id": "bad"})
         args = {"contract": registered["contract"], "snapshot": registered["snapshot"], "request_id": "first"}
