@@ -1,0 +1,7 @@
+test,condition,interaction_pass,interaction_total,visual_pass,visual_total,implementation_pass,implementation_total,passed,failed,unverified,total,pass_percent,elapsed_seconds,final_grading_seconds
+Single-page test,No QA tool,5,8,0,4,3,3,8,7,0,15,53.3,747,9.5
+Single-page test,Playwright MCP,4,8,0,4,3,3,7,8,0,15,46.7,783,9.3
+Single-page test,Improved Gargli,8,8,4,4,3,3,15,0,0,15,100.0,879,6.0
+Multi-page test,No QA tool,8,17,0,16,3,3,11,25,0,36,30.6,784,14.3
+Multi-page test,Playwright MCP,12,17,0,16,3,3,15,21,0,36,41.7,804,12.4
+Multi-page test,Improved Gargli,17,17,16,16,3,3,36,0,0,36,100.0,1291,10.2

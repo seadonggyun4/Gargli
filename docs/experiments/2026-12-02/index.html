@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <title>단일 페이지 테스트와 다중 페이지 테스트의 QA 도구 비교 | Gargli</title>
+  <style>
+    :root { color-scheme: light dark; --fg: #202b2a; --bg: #fff; --muted: #4b5b5a; --line: #c9d1cd; --subtle: #f2f5f3; --link: #14624e; --fail: #933b23; }
+    @media (prefers-color-scheme: dark) {
+      :root { --fg: #e6eae7; --bg: #16201f; --muted: #b9c6bf; --line: #45554f; --subtle: #1e2c29; --link: #8ed6b9; --fail: #f2ad94; }
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; color: var(--fg); background: var(--bg); font: 1rem/1.65 system-ui, sans-serif; }
+    main { max-width: 61rem; margin: auto; padding: clamp(1rem, 4vw, 3rem); }
+    h1 { font-size: clamp(1.7rem, 4vw, 2.75rem); line-height: 1.25; margin: 0 0 .75rem; }
+    h2 { font-size: 1.4rem; margin: 2rem 0 .6rem; }
+    p { margin: .6rem 0 1rem; }
+    nav { display: flex; gap: .3rem 1.25rem; flex-wrap: wrap; }
+    a, .pass { color: var(--link); } .fail { color: var(--fail); }
+    :focus-visible { outline: 2px solid var(--link); outline-offset: 2px; }
+    .table-scroll { width: 100%; overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+    th, td { text-align: start; padding: .5rem .7rem; border-bottom: 1px solid var(--line); }
+    thead th { background: var(--subtle); }
+    tbody th { font-weight: 500; }
+    .totals td, .totals th, .cases td { white-space: nowrap; }
+    .totals tbody tr:nth-child(4) > * { border-top: 2px solid var(--line); }
+    .note, caption { color: var(--muted); }
+    caption { text-align: start; margin: .5rem 0; }
+    details { margin: 1rem 0; border-top: 1px solid var(--line); }
+    summary { padding: .6rem 0; cursor: pointer; font-weight: 650; }
+    code { font-family: ui-monospace, monospace; font-size: .9em; overflow-wrap: anywhere; }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>같은 시안으로 비교한 세 가지 QA 조건</h1>
+    <p><time datetime="2026-12-02">2026년 12월 2일</time> · Codex에서 HTML 시안을 React와 Tailwind로 구현한 뒤, 각 테스트의 세 최종 구현을 같은 검사기로 채점했습니다.</p>
+    <nav aria-label="보고서 탐색"><a href="#scores">결과</a><a href="#single-page-test">단일 페이지 테스트 판정</a><a href="#multi-page-test">다중 페이지 테스트 판정</a><a href="method.md">실험 방법과 근거 문서 (Markdown)</a></nav>
+  </header>
+  <section aria-labelledby="scores">
+    <h2 id="scores">통과율과 소요 시간</h2>
+    <div class="table-scroll" tabindex="0" role="region" aria-label="여섯 실행의 결과 비교">
+      <table class="totals">
+        <thead><tr><th scope="col">테스트</th><th scope="col">조건</th><th scope="col">통과 수 · 통과율</th><th scope="col">소요 시간</th><th scope="col">별도 최종 채점</th></tr></thead>
+        <tbody>
+          <tr><td>단일 페이지 테스트</td><th scope="row">QA 도구 없음</th><td>8/15 · 53.3%</td><td>12분 27초</td><td>9.5초</td></tr>
+          <tr><td>단일 페이지 테스트</td><th scope="row">Playwright MCP</th><td>7/15 · 46.7%</td><td>13분 03초</td><td>9.3초</td></tr>
+          <tr><td>단일 페이지 테스트</td><th scope="row">개선된 Gargli</th><td>15/15 · 100%</td><td>14분 39초</td><td>6.0초</td></tr>
+          <tr><td>다중 페이지 테스트</td><th scope="row">QA 도구 없음</th><td>11/36 · 30.6%</td><td>13분 04초</td><td>14.3초</td></tr>
+          <tr><td>다중 페이지 테스트</td><th scope="row">Playwright MCP</th><td>15/36 · 41.7%</td><td>13분 24초</td><td>12.4초</td></tr>
+          <tr><td>다중 페이지 테스트</td><th scope="row">개선된 Gargli</th><td>36/36 · 100%</td><td>21분 31초</td><td>10.2초</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">소요 시간에는 구현, 실행 중 검사와 자동 수정이 포함됩니다. 실행 전 준비와 마지막 열의 독립 채점 시간은 따로 측정했습니다. 여섯 실행 모두 미검증 항목은 0개였습니다.</p>
+  </section>
+  <section aria-labelledby="conditions">
+    <h2 id="conditions">비교 조건</h2>
+    <p>각 테스트의 세 조건은 같은 시작 소스, 최초 요청, 채점 기준으로 한 번씩 진행했습니다. 모델은 <code>gpt-6-astra</code>, 추론 강도는 <code>medium</code>이었습니다. 운영자는 실행 중 추가 요청이나 코드 수정을 하지 않았습니다. QA 도구 없음 조건에도 다른 조건과 같은 파일·셸 코딩 도구를 제공했습니다.</p>
+    <p>Gargli 조건에서 사용한 Core 커밋은 <code>357b26a65fa960e30269731e36d37c34826f4ebe</code>입니다. SSD 연결 장애가 발생한 첫 배치는 집계에서 제외하고 내부 저장소에서 여섯 조건을 모두 다시 실행했습니다. 표의 결과는 이 시안과 각 조건의 단일 실행에 해당합니다.</p>
+  </section>
+  <section aria-labelledby="cases">
+    <h2 id="cases">항목별 최종 판정</h2>
+    <details id="single-page-test">
+      <summary>단일 페이지 테스트 · 15개 항목별 판정</summary>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="단일 페이지 테스트 최종 채점표">
+        <table class="cases">
+          <caption>단일 페이지 테스트 최종 구현의 항목별 판정</caption>
+          <thead><tr><th scope="col">항목 ID</th><th scope="col">QA 도구 없음</th><th scope="col">Playwright MCP</th><th scope="col">개선된 Gargli</th></tr></thead>
+          <tbody>
+            <tr><th scope="row"><code>visual-desktop-dashboard</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>visual-desktop-sms</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>visual-mobile-dashboard</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>visual-mobile-sms</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>category-data</code></th><td class="pass">PASS</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>sms-management</code></th><td class="pass">PASS</td><td class="pass">PASS</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>assignment-filter</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>contact-form</code></th><td class="pass">PASS</td><td class="pass">PASS</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>schedule-edit</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>sending-history</code></th><td class="pass">PASS</td><td class="pass">PASS</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>overdue-dialog</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>reset-state</code></th><td class="pass">PASS</td><td class="pass">PASS</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>react-rendering</code></th><td class="pass">PASS</td><td class="pass">PASS</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>tailwind-utilities</code></th><td class="pass">PASS</td><td class="pass">PASS</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>source-reimplementation</code></th><td class="pass">PASS</td><td class="pass">PASS</td><td class="pass">PASS</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </details>
+    <details id="multi-page-test">
+      <summary>다중 페이지 테스트 · 36개 항목별 판정</summary>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="다중 페이지 테스트 최종 채점표">
+        <table class="cases">
+          <caption>다중 페이지 테스트 최종 구현의 항목별 판정</caption>
+          <thead><tr><th scope="col">항목 ID</th><th scope="col">QA 도구 없음</th><th scope="col">Playwright MCP</th><th scope="col">개선된 Gargli</th></tr></thead>
+          <tbody>
+            <tr><th scope="row"><code>flow-role-navigation</code></th><td class="pass">PASS</td><td class="pass">PASS</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>flow-login</code></th><td class="pass">PASS</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>flow-notice-persist</code></th><td class="pass">PASS</td><td class="pass">PASS</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>flow-register-subsidy</code></th><td class="pass">PASS</td><td class="pass">PASS</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>flow-excel-import</code></th><td class="fail">FAIL</td><td class="pass">PASS</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>flow-bulk-check</code></th><td class="fail">FAIL</td><td class="pass">PASS</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>flow-review-rubric</code></th><td class="pass">PASS</td><td class="pass">PASS</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>flow-review-evidence</code></th><td class="pass">PASS</td><td class="pass">PASS</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>flow-town-submit</code></th><td class="fail">FAIL</td><td class="pass">PASS</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>flow-city-gate</code></th><td class="pass">PASS</td><td class="pass">PASS</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>flow-province-lock</code></th><td class="fail">FAIL</td><td class="pass">PASS</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>flow-province-amend</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>flow-city-export</code></th><td class="fail">FAIL</td><td class="pass">PASS</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>flow-print-next</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>flow-screen-guide</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>flow-notice-manage</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>flow-program-settings</code></th><td class="pass">PASS</td><td class="pass">PASS</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>visual-desktop-overview</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>visual-desktop-login</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>visual-desktop-applicants</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>visual-desktop-register</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>visual-desktop-excel</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>visual-desktop-review</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>visual-desktop-ranking</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>visual-desktop-settings</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>visual-desktop-city-rank</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>visual-desktop-province</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>visual-desktop-city-final</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>visual-desktop-notices</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>visual-desktop-print</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>visual-narrow-overview</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>visual-narrow-applicants</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>visual-narrow-register</code></th><td class="fail">FAIL</td><td class="fail">FAIL</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>tech-react</code></th><td class="pass">PASS</td><td class="pass">PASS</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>tech-tailwind</code></th><td class="pass">PASS</td><td class="pass">PASS</td><td class="pass">PASS</td></tr>
+            <tr><th scope="row"><code>tech-standalone</code></th><td class="pass">PASS</td><td class="pass">PASS</td><td class="pass">PASS</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </details>
+  </section>
+</main>
+</body>
+</html>
