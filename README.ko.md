@@ -41,6 +41,10 @@ flowchart TD
 | 실행 이력과 체크포인트 | SQLite에 검수 계약·제출·결과를 기록합니다. 복구할 수 있는 대상 스냅샷의 파일은 별도 체크포인트에 보관합니다. [실행 이력](gargli/history.py) · [체크포인트](gargli/checkpoints.py) |
 | 종료 조건이 있는 피드백 루프 | 보관한 최선의 실행과 이번 결과를 항목별로 비교해 다음 수정에 쓸 근거를 돌려줍니다. 결과가 오래됐거나 불확실할 때, 개선이 멈추거나 검사 예산을 소진했을 때는 중단할 수 있습니다. [진척 판정](gargli/progress.py) · [수정 안내](gargli/guidance.py) |
 
+## Gargli 0.8.0 · 빌드 기록과 검수 사전점검
+
+빌드 파이프라인에서 검수 대상 소스의 스냅숏을 기록하고, 배포한 이미지나 정적 사이트 번들의 SHA-256과 연결할 수 있습니다. 제출 전에는 검사기, 계정 역할·관할, 격리된 합성 자료와 남은 예산을 항목별로 확인할 수 있습니다. 사전점검은 검사기를 실행하거나 예산을 예약하지 않습니다. 빌드 기록과 공식 결과는 검수자의 로컬 프로젝트에 보관할 수 있습니다. [로컬 기록](docs/qa.md#keep-the-records-on-the-qa-workstation) · [빌드·배포 연결](docs/qa.md#record-the-source-used-by-a-deployment) · [사전점검](docs/qa.md#inspect-readiness-before-submission)
+
 ## Gargli 0.7.0 · 외부 배포본 검수
 
 검사기는 각 항목의 실제 응답을 배포본과 제출한 소스 스냅숏에 연결할 수 있습니다. Gargli는 검사 전후에 배포본이 같은지 확인합니다. 출처를 확인할 수 없는 항목은 미검증으로 남기고 독립된 검사의 결과는 유지합니다. [외부 서비스 검사기 설정](docs/qa.md#verify-an-external-deployment)

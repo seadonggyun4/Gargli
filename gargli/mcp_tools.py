@@ -3,6 +3,7 @@ import re
 from pathlib import Path
 
 from . import inputs
+from .preflight import inspect_readiness
 from .service import Service
 
 
@@ -52,11 +53,13 @@ TOOLS = [
         "name": "gargli_status",
         "description": "Read only. With no arguments, return the active contract and current target "
                        "snapshot for submission, with the task's time budget and cost of a fresh reservation. "
+                       "With preflight=true, inspect checker prerequisites and reservation shortfalls offline. "
                        "With run_id or request_id, return that run and "
                        "its verdict for the registered snapshot. External deployment observations apply only "
                        "to the recorded run; status does not contact the service. After a lost submit response, "
                        "look up the original request_id and stop if the outcome is uncertain.",
-        "inputSchema": {**_object({"run_id": _TEXT, "request_id": _TEXT}), "maxProperties": 1},
+        "inputSchema": {**_object({"run_id": _TEXT, "request_id": _TEXT,
+                                   "preflight": {"type": "boolean", "enum": [True]}}), "maxProperties": 1},
         "annotations": {"readOnlyHint": True},
     },
 ]
@@ -95,9 +98,13 @@ class ToolSession:
             request = inputs.word(arguments["request_id"])
             return self._service(readonly=False).submit(arguments["contract"], arguments["snapshot"], request)
         if name == "gargli_status":
-            inputs.fields(arguments, (), ("run_id", "request_id"))
+            inputs.fields(arguments, (), ("run_id", "request_id", "preflight"))
             if len(arguments) > 1:
-                raise ValueError("choose only one of run_id or request_id")
+                raise ValueError("choose one status query")
+            if "preflight" in arguments:
+                if arguments["preflight"] is not True:
+                    raise ValueError("preflight must be true")
+                return inspect_readiness(self.path, self.state, expected_config_digest=self.config_digest)
             service = self._service(readonly=True)
             if "request_id" in arguments:
                 run_id = service.history.request_run(service.task, inputs.word(arguments["request_id"]))

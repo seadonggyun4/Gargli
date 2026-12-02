@@ -22,6 +22,8 @@ _APPLICATION_ID = 0x47525141  # GRQA
 _BASE_SCHEMA_VERSION = 1
 _BUDGET_SCHEMA_VERSION = 2
 DEFAULT_TIME_BUDGET = 3600
+DEFAULT_CALL_BUDGET = DEFAULT_REQUEST_BUDGET = 256
+DEFAULT_LEGACY_REVISIONS = 3
 
 # Install atomically on the first approved budget change. A pre-upgrade writer
 # that already opened this DB cannot reserve a run on a newly amended task
@@ -438,6 +440,48 @@ class History:
                     state['changes'] = [dict(row) for row in events]
             return state
 
+    def preview_reservation(self, lineage, contract, snapshot, *, calls, seconds):
+        """Cost of a fresh official run. Read the caps and all counters in one transaction."""
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN')
+            task = self._lineage(db, lineage)
+            if task['head'] != contract:
+                raise HistoryError('STALE_CONTRACT')
+            policy = self._policy(self._contract_at(db, lineage, contract))
+            revision = self._budget_revision(db, lineage)
+            stamp = 'budget_revision' if revision else '0 AS budget_revision'
+            previous = db.execute(f'SELECT run_id,contract_digest,stop_reason,{stamp} FROM runs '
+                                  'WHERE lineage=? ORDER BY attempt DESC LIMIT 1', (lineage,)).fetchone()
+            stop = self._active_stop(db, previous, contract, policy is not None, revision)
+            issues = [stop] if stop else []
+            def measured(signature):
+                return db.execute('SELECT 1 FROM runs WHERE lineage=? AND contract_digest=? AND input_digest=?',
+                                  (lineage, signature, snapshot)).fetchone() is not None
+            if measured(contract):
+                issues.append('SNAPSHOT_ALREADY_SUBMITTED')
+            elif policy and policy['version'] == 3:
+                bridge = self._resume_record(db, lineage, contract)
+                if bridge and measured(bridge['previous_contract']):
+                    issues.append('PREVIOUS_SNAPSHOT')
+            attempts, used_calls, used_seconds = db.execute(
+                'SELECT count(*),coalesce(sum(calls),0),coalesce(sum(seconds),0) FROM runs WHERE lineage=?',
+                (lineage,)).fetchone()
+            def cap(key, default):
+                return default if task[key] is None else task[key]
+            max_revisions = cap('max_revisions', policy['max_revisions'] if policy else DEFAULT_LEGACY_REVISIONS)
+            result = {}
+            for name, limit, used, required, issue in (
+                    ('attempts', max_revisions + 1, attempts, 1, 'REVISION_LIMIT'),
+                    ('requests', cap('max_requests', DEFAULT_REQUEST_BUDGET), task['requests_used'], 1, 'REQUEST_BUDGET'),
+                    ('calls', cap('max_calls', DEFAULT_CALL_BUDGET), used_calls, calls, 'CALL_BUDGET'),
+                    ('seconds', cap('max_seconds', DEFAULT_TIME_BUDGET), used_seconds, seconds, 'TIME_BUDGET')):
+                remaining = limit - used
+                short = max(0, required - remaining)
+                result[name] = dict(limit=limit, used=used, remaining=remaining, required=required, shortfall=short)
+                if short and issue not in issues:
+                    issues.append(issue)
+            return result, issues
+
     def set_time_budget(self, lineage, *, contract, expected_limit, expected_used, expected_revision,
                         new_limit, change_id, reason):
         """Set the absolute task limit once against the operator's reviewed state."""
@@ -480,13 +524,14 @@ class History:
             return event
 
     def begin(self, lineage, contract_digest, request_id, input_digest, *, max_revisions=None,
-              max_calls=256, max_seconds=DEFAULT_TIME_BUDGET, max_requests=256, calls=1, seconds=1):
+              max_calls=DEFAULT_CALL_BUDGET, max_seconds=DEFAULT_TIME_BUDGET,
+              max_requests=DEFAULT_REQUEST_BUDGET, calls=1, seconds=1):
         """Return (should_dispatch, run). Budgets reserve worst-case checker cost.
 
         A crashed process can leave the first state permanently OUTCOME_UNKNOWN.
         An exact duplicate can look up the record but must never take over its work.
         """
-        limits = (3 if max_revisions is None else max_revisions, max_calls, max_seconds, max_requests)
+        limits = (DEFAULT_LEGACY_REVISIONS if max_revisions is None else max_revisions, max_calls, max_seconds, max_requests)
         if any(type(x) is not int or x < 0 or x >= 2**31 for x in (*limits, calls, seconds)):
             raise HistoryError('INVALID_BUDGET')
         if not isinstance(request_id, str) or not request_id.strip():

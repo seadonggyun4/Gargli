@@ -145,7 +145,10 @@ def settings(path):
     from .adapters import validate_checker
 
     config = load(path)
-    fields(config, ("task", "root", "target", "baseline", "environment", "checkers"), ("repair",))
+    fields(config, ("task", "root", "target", "baseline", "environment", "checkers"), ("repair", "preflight"))
+    if "preflight" in config:
+        from .preflight import validate_policy
+        validate_policy(config["preflight"])
     if "repair" in config:
         from .progress import repair_policy
         if not isinstance(config["repair"], dict):

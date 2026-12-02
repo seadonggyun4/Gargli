@@ -322,3 +322,103 @@ class ExternalServiceTests(unittest.TestCase):
         self.assertEqual(duplicate["run_id"], result["run_id"])
         self.assertEqual(self.statuses(result), ["PASS", "PASS"])
         self.assertEqual(self.server.requests_seen, ["/identity", "/a", "/b", "/identity"])
+
+    def enable_environment(self):
+        self.identity["environment"] = "dev-1"
+        self.checker["service_binding"]["environment"] = "dev-1"
+
+    def test_environment_filters_responses_individually_and_keeps_real_failure(self):
+        self.enable_environment()
+        for index, (identity, code, fields) in enumerate((
+            (None, "SERVICE_SNAPSHOT_UNVERIFIED", None),
+            ({key: value for key, value in self.identity.items() if key != "environment"},
+             "SERVICE_SNAPSHOT_UNVERIFIED", None),
+            (dict(self.identity, credential="private-secret"), "SERVICE_SNAPSHOT_UNVERIFIED", None),
+            (dict(self.identity, environment="private-location"), "SERVICE_SNAPSHOT_MISMATCH", ["environment"]),
+            (dict(self.identity, service="private-service"), "SERVICE_SNAPSHOT_MISMATCH", ["service"]),
+            (dict(self.identity, snapshot=OTHER), "SERVICE_SNAPSHOT_MISMATCH", ["snapshot"]),
+            (dict(self.identity, deployment=OTHER), "SERVICE_SNAPSHOT_MISMATCH", ["deployment"]),
+        )):
+            with self.subTest(index=index):
+                self.prepare(f"environment-row-{index}", local=True)
+                self.server.responses["a"] = (self.identity, 2)
+                self.server.responses["b"] = (identity, 987654321)
+                run = self.submit()
+                first, second, local = run["result"]["items"]
+                self.assertEqual(self.statuses(run), ["FAIL", "UNVERIFIED", "PASS"])
+                self.assertEqual(first["service_attribution"], {"reason": "VERIFIED", "identity": self.identity})
+                self.assertEqual(second["code"], code)
+                self.assertFalse(second["evidence"])
+                attribution = second["service_attribution"]
+                self.assertEqual(attribution.get("mismatched_fields"), fields)
+                self.assertEqual(attribution["reason"], "MISMATCH" if fields else "INVALID_IDENTITY")
+                if fields in (["deployment"], ["snapshot"]):
+                    self.assertEqual(attribution["identity"], identity)
+                else:
+                    self.assertIsNone(attribution["identity"])
+                self.assertNotIn("service_attribution", local)
+                # Include the whole stored result, so joining receipts or feedback cannot leak foreign output.
+                stored = json.dumps(run["result"])
+                for secret in ("987654321", "private-location", "private-service", "private-secret"):
+                    self.assertNotIn(secret, stored)
+                self.assertEqual(self.server.requests_seen, ["/identity", "/a", "/b", "/identity"])
+
+    def test_environment_rejects_precheck_mismatch_before_work(self):
+        self.enable_environment()
+        for index, (probe, code) in enumerate((
+            (None, "SERVICE_SNAPSHOT_UNVERIFIED"),
+            ({"service_identity": dict(self.identity, environment=["dev-1"])}, "SERVICE_SNAPSHOT_UNVERIFIED"),
+            ({"service_identity": dict(self.identity, environment="private-location")}, "SERVICE_SNAPSHOT_MISMATCH"),
+            ({"service_identity": dict(self.identity, deployment=OTHER)}, "SERVICE_SNAPSHOT_MISMATCH"),
+        )):
+            with self.subTest(index=index):
+                self.prepare(f"environment-pre-{index}", local=True)
+                self.server.probes[0] = probe
+                run = self.submit()
+                self.assertEqual(self.statuses(run), ["UNVERIFIED", "UNVERIFIED", "PASS"])
+                self.assertEqual(run["result"]["items"][0]["code"], code)
+                receipt = run["result"]["receipts"]["remote"]
+                self.assertEqual(receipt["reason"], code)
+                self.assertIsNone(receipt["service_binding"]["after"])
+                self.assertNotIn("private-location", json.dumps(run["result"]))
+                self.assertEqual(self.server.requests_seen, ["/identity"])
+
+    def test_environment_distinguishes_replacement_from_postcheck_scope_mismatch_and_lost_identity(self):
+        self.enable_environment()
+        for index, (identity, code) in enumerate((
+            (None, "SERVICE_SNAPSHOT_UNVERIFIED"),
+            (dict(self.identity, deployment=OTHER, snapshot=OTHER), "SERVICE_SNAPSHOT_CHANGED"),
+            (dict(self.identity, deployment=OTHER, environment="private-location"), "SERVICE_SNAPSHOT_MISMATCH"),
+            (dict(self.identity, snapshot=OTHER), "SERVICE_SNAPSHOT_MISMATCH"),
+        )):
+            with self.subTest(index=index):
+                self.prepare(f"environment-post-{index}", local=True)
+                self.server.responses["b"] = (self.identity, 987654321)
+                self.server.probes[1] = {"service_identity": identity} if identity else None
+                run = self.submit()
+                self.assertEqual(self.statuses(run), ["UNVERIFIED", "UNVERIFIED", "PASS"])
+                receipt = run["result"]["receipts"]["remote"]
+                self.assertEqual(receipt["reason"], code)
+                self.assertEqual(receipt["service_binding"]["before"]["identity"], self.identity)
+                for case in run["result"]["items"][:2]:
+                    self.assertEqual(case["code"], code)
+                    self.assertFalse(case["evidence"])
+                self.assertNotIn("987654321", json.dumps(run["result"]))
+                self.assertNotIn("private-location", json.dumps(run["result"]))
+                self.assertEqual(self.server.requests_seen, ["/identity", "/a", "/b", "/identity"])
+
+    def test_binding_environment_is_an_operator_reviewed_identifier(self):
+        self.enable_environment()
+        self.prepare()
+        config = inputs.load(self.config)
+        binding = config["checkers"]["remote"]["service_binding"]
+        for field in (None, False, "", "a/b", "a"*129, {"unexpected": "key"}):
+            with self.subTest(field=field):
+                binding["environment"] = field
+                self.config.write_text(json.dumps(config))
+                with self.assertRaisesRegex(ValueError, "environment identifier"):
+                    ToolSession(self.config)
+        binding["environment"] = "prod"
+        self.config.write_text(json.dumps(config))
+        self.assertEqual(ToolSession(self.config).call("gargli_status", {})["issue"], "CHECKER_CHANGE_REVIEW_REQUIRED")
+        self.assertEqual(self.server.requests_seen, [])

@@ -18,13 +18,15 @@ Keep the operator config, checker, baseline and QA history outside the agent's e
 | --- | --- | --- |
 | `gargli_register` | `checklist` with the inline object in the [example](../examples/login/checklist.json) | Registered contract digest, current target snapshot, any snapshot issue and unsupported checkers |
 | `gargli_submit` | Exact `contract`, `snapshot`, and a `request_id` for this submission | Run ID and current verdict, including observed case results, evidence, feedback, budget and next action when a run was recorded |
-| `gargli_status` | `{}` for the current snapshot, or **one** of `run_id` and `request_id` | With no selector, returns contract, snapshot and issue. With a selector, returns the recorded run and its current applicability. Read-only in both modes. |
+| `gargli_status` | `{}` for the current snapshot, or one of `preflight: true`, `run_id`, or `request_id` | Inspect the current snapshot, preflight the next submission, or read a recorded run. All queries are read-only. |
 
 Hosts may prefix the three tool names with the connection name. Protocol-level success means the tool delivered a decision. Read the returned `current_verdict`, `next_action` and `stop_reason` to decide how to proceed. Checker output is observation data.
 
 For a screen check, include the optional `browser` descriptor on the relevant checklist item at registration. A visual comparison also needs an operator-provided PNG reference. Use the same submission and status calls. Item results and feedback carry the observed browser context and its evidence digests when available. [Browser and visual checks](qa.md#check-a-screen-or-a-visual-reference)
 
-A configured external-service checker uses the same three tools. The operator selects the service and deployment digest; submit checks identity before and after the inspection and verifies each returned case. For results marked `service_observation_scope: during_run_only`, report the recorded deployment and inspection time. Status and duplicate requests read that run without probing the endpoint. [External deployment contract](qa.md#verify-an-external-deployment)
+A configured external-service checker uses the same three tools. The operator selects the service and deployment digest; submit checks identity before and after the inspection and verifies each returned case. For results marked `service_observation_scope: during_run_only`, report the recorded deployment and inspection time. Status and duplicate requests read that run without probing the endpoint. Operators can save a recorded run locally with [export-run](qa.md#keep-the-records-on-the-qa-workstation). [External deployment contract](qa.md#verify-an-external-deployment)
+
+Call `gargli_status` with `{"preflight": true}` before a formal submission to inspect the operator's reviewed prerequisites and the next reservation. The server reads its selected configuration and local evidence. The model supplies no paths or credentials. This query is exclusive with `run_id` and `request_id`. Readiness does not produce a QA verdict. [Preflight policy and evidence](qa.md#inspect-readiness-before-submission)
 
 ## Read a repair response
 

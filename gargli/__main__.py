@@ -3,7 +3,9 @@ import json
 from pathlib import Path
 import sqlite3
 
+from . import deployment
 from .inputs import load
+from .preflight import inspect_readiness
 from .service import Service
 
 
@@ -18,6 +20,8 @@ def main(argv=None):
         if action == "revise":
             cmd.add_argument("--previous", required=True)
             cmd.add_argument("--reason", required=True, help="operator's scope or checker change")
+    deployment.add_commands(commands)
+    commands.add_parser("preflight", help="inspect registered checker readiness, reviewed prerequisites and budget")
     commands.add_parser("snapshot")
     commands.add_parser("time-budget", help="inspect the task's reserved seconds, next plan and change history")
     change = commands.add_parser("set-time-budget", help="record an operator-reviewed absolute time limit")
@@ -41,6 +45,9 @@ def main(argv=None):
     lookup = commands.add_parser("status").add_mutually_exclusive_group(required=True)
     lookup.add_argument("run_id", nargs="?")
     lookup.add_argument("--request-id", help="look up the original run by its submission ID")
+    export = commands.add_parser("export-run", help="save a recorded run to a new private local JSON file")
+    export.add_argument("run_id")
+    export.add_argument("--output", required=True, type=Path)
     recovery = commands.add_parser("recover-best", help="copy the best inspected target into a fresh directory")
     recovery.add_argument("--candidate", choices=("best", "coverage"), default="best",
                           help="select the comparable best or the retained coverage candidate")
@@ -49,6 +56,17 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         state = args.state or args.config.parent / ".gargli" / "history.db"
+        if args.action in ("build-capture", "deployment-bind"):
+            print(json.dumps(deployment.run(args), indent=2))
+            return 0
+        if args.action == "export-run":
+            result = deployment.export_run(args.config, state, args.run_id, output=args.output)
+            print(json.dumps(result, indent=2))
+            return 0
+        if args.action == "preflight":
+            result = inspect_readiness(args.config, state)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result["ready"] else 1
         if args.action in ("set-time-budget", "resume-progress") and not state.is_file():
             raise ValueError("select an existing registered task history")
         readonly = args.action in ("snapshot", "status", "recover-best", "time-budget") or (

@@ -1,5 +1,6 @@
 """Exercise the built wheel's CLI and MCP commands outside the checkout."""
 import argparse
+import hashlib
 from email.parser import BytesParser
 import json
 import os
@@ -98,11 +99,34 @@ def smoke(repo, dist, wheel_dir):
         snapshot = cli("snapshot")
         if snapshot["contract"] != registered["contract"] or snapshot["issue"] is not None:
             raise ValueError("installed CLI did not bind the current contract")
+        # Exercise both build-job commands outside the source tree. Model a static
+        # release whose delivery service reports the digest of these exact bytes.
+        artifact = directory / "release.zip"
+        with zipfile.ZipFile(artifact, "w") as bundle:
+            bundle.write(project / "product/login.py", arcname="product/login.py")
+        artifact_digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+        scope = ["--service", "login", "--environment", "staging"]
+        captured = cli("build-capture", *scope, "--output", directory / "build.json")
+        cli("deployment-bind", *scope, "--capture", directory / "build.json",
+            "--capture-sha256", captured["capture_sha256"], "--kind", "static-bundle",
+            "--artifact", artifact, "--deployed-digest", "sha256:" + artifact_digest,
+            "--output", directory / "identity.json")
+        identity = json.loads((directory / "identity.json").read_bytes())["service_identity"]
+        if identity != {"service": "login", "environment": "staging", "deployment": artifact_digest,
+                        "snapshot": snapshot["snapshot"]} or not cli("preflight")["ready"]:
+            raise ValueError("installed build, deployment and preflight commands disagree on the registered target")
         result = cli("submit", "--contract", snapshot["contract"], "--snapshot", snapshot["snapshot"],
                      "--request", "package-smoke")
         status = cli("status", result["run_id"])
         if status["current_verdict"] != "PASSED" or status["state"] != "FINISHED":
             raise ValueError(f"installed CLI did not pass the example: {status}")
+        exported = cli("export-run", result["run_id"], "--output",
+                       project / ".gargli/exports" / (result["run_id"] + ".json"))
+        record_path = project / ".gargli/exports" / (exported["run_id"] + ".json")
+        record = json.loads(record_path.read_bytes())
+        if not (record["result"] == result["result"] and record["snapshot"] == snapshot["snapshot"]
+                and hashlib.sha256(record_path.read_bytes()).hexdigest() == exported["export_sha256"]):
+            raise ValueError("installed history export differs from the official run")
         hook = [binaries / "gargli-codex-hook", "--config", project / "gargli.json",
                 "--contract", registered["contract"]]
         event = {"hook_event_name": "Stop", "session_id": "installed-package", "cwd": str(project)}
@@ -137,21 +161,24 @@ def mcp_smoke(binaries, env, project, directory, target):
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         request(2, "tools/list", {}),
         request(3, "tools/call", {"name": "gargli_register", "arguments": {"checklist": checklist}}),
-        request(4, "tools/call", {"name": "gargli_submit", "arguments": submit}),
-        request(5, "tools/call", {"name": "gargli_status", "arguments": {"request_id": "mcp-smoke"}}),
+        request(4, "tools/call", {"name": "gargli_status", "arguments": {"preflight": True}}),
+        request(5, "tools/call", {"name": "gargli_submit", "arguments": submit}),
+        request(6, "tools/call", {"name": "gargli_status", "arguments": {"request_id": "mcp-smoke"}}),
     ]
     wire = "".join(json.dumps(message) + "\n" for message in requests)
     raw = subprocess.check_output([binaries / "gargli-mcp", "--config", project / "gargli.json"],
                                   input=wire, text=True, cwd=directory, env=env, timeout=60)
     answers = [json.loads(line) for line in raw.splitlines()]
-    if [a["id"] for a in answers] != [1, 2, 3, 4, 5]:
+    if [a["id"] for a in answers] != [1, 2, 3, 4, 5, 6]:
         raise ValueError("unexpected messages on MCP stdout")
-    hello, catalog, register, checked, status = [a["result"] for a in answers]
+    hello, catalog, register, readiness, checked, status = [a["result"] for a in answers]
     if hello["protocolVersion"] != "2025-11-25" or sorted(t["name"] for t in catalog["tools"]) != [
             "gargli_register", "gargli_status", "gargli_submit"]:
         raise ValueError("installed MCP discovery failed")
-    if any(r["isError"] for r in (register, checked, status)):
+    if any(r["isError"] for r in (register, readiness, checked, status)):
         raise ValueError("installed MCP execution failed")
+    if not readiness["structuredContent"]["ready"]:
+        raise ValueError("installed MCP could not confirm readiness of the local fixture")
     if register["structuredContent"]["snapshot"] != target["snapshot"]:
         raise ValueError("installed MCP and CLI disagreed on the target")
     inspected = status["structuredContent"]

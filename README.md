@@ -41,6 +41,10 @@ flowchart TD
 | Run history and checkpoints | SQLite records the contract, submissions and results. Separate file checkpoints preserve recoverable target snapshots. [History](gargli/history.py) · [Checkpoints](gargli/checkpoints.py) |
 | Bounded feedback loop | Gargli compares individual items with the best retained run and returns evidence for the next edit. Stale or uncertain results, stalled progress and exhausted budgets can stop the loop. [Progress](gargli/progress.py) · [Repair guidance](gargli/guidance.py) |
 
+## Gargli 0.8.0 · Build evidence and submission readiness
+
+Build jobs can link the selected source snapshot to the digest of a deployed image or static bundle. Before submitting, inspect checker availability, account role and jurisdiction, isolated synthetic fixtures and the remaining reservation budget per checklist. Preflight runs no checker and spends no budget. Build records and official run exports can stay in the local QA project. [Local records](docs/qa.md#keep-the-records-on-the-qa-workstation) · [Build integration](docs/qa.md#record-the-source-used-by-a-deployment) · [Preflight](docs/qa.md#inspect-readiness-before-submission)
+
 ## Gargli 0.7.0 · Checking an external deployment
 
 A trusted checker can now tie each result to the deployed build and the submitted source snapshot. Gargli checks deployment identity before and after the run. Cases without matching evidence stay unverified, and independent checks keep their results. [Configure a service checker](docs/qa.md#verify-an-external-deployment)

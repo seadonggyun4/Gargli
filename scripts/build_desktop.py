@@ -8,8 +8,8 @@ from tempfile import NamedTemporaryFile
 from zipfile import ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULES = ("__init__", "__main__", "adapters", "browser", "checkpoints", "codex_hook", "guidance", "history", "inputs",
-           "layout", "mcp", "mcp_tools", "png", "progress", "service", "visual")
+MODULES = ("__init__", "__main__", "adapters", "browser", "checkpoints", "codex_hook", "deployment", "guidance", "history", "inputs",
+           "layout", "mcp", "mcp_tools", "png", "preflight", "progress", "service", "visual")
 SOURCES = {
     "manifest.json": "packaging/desktop/manifest.json",
     "scripts/launcher.py": "packaging/desktop/launcher.py",

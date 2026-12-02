@@ -60,10 +60,12 @@ def validate_checker(spec):
         binding = spec["service_binding"]
         if (spec.get("target_mode") != "external-service" or spec["format"] != "cases-json"
                 or not isinstance(binding, dict)
-                or set(binding) != {"service", "deployment", "probe_timeout_seconds"}):
+                or set(binding) - {"environment"} != {"service", "deployment", "probe_timeout_seconds"}):
             raise ValueError("service_binding requires a cases-json external-service checker and exact identity fields")
         if not _matches(SERVICE_NAME, binding["service"]) or not _matches(SHA256, binding["deployment"]):
             raise ValueError("service_binding needs a service identifier and an immutable lowercase SHA-256 deployment")
+        if "environment" in binding and not _matches(SERVICE_NAME, binding["environment"]):
+            raise ValueError("service_binding needs a bounded environment identifier")
         timeout = binding["probe_timeout_seconds"]
         if type(timeout) is not int or not 1 <= timeout <= 30:
             raise ValueError("probe_timeout_seconds must be an integer between 1 and 30")
@@ -165,27 +167,49 @@ def _parse_report(data):
     return json.loads(data.decode("utf-8"), object_pairs_hook=_unique_fields, parse_constant=_reject_constant)
 
 
+def _identity_observation(value, expected):
+    if (not isinstance(value, dict) or value.keys() != expected.keys()
+            or not _matches(SERVICE_NAME, value["service"])
+            or not _matches(SHA256, value["deployment"]) or not _matches(SHA256, value["snapshot"])
+            or ("environment" in expected and not _matches(SERVICE_NAME, value["environment"]))):
+        return {"reason": "INVALID_IDENTITY", "identity": None}
+    if value == expected:
+        return {"reason": "VERIFIED", "identity": expected}
+    if "environment" not in expected:
+        return {"reason": "MISMATCH", "identity": value}
+    mismatches = sorted(key for key in expected if expected[key] != value[key])
+    # A different service/environment is outside the operator's selection.
+    # Identify the conflicting fields without forwarding foreign identifiers.
+    same_scope = value["service"] == expected["service"] and value["environment"] == expected["environment"]
+    return {"reason": "MISMATCH", "identity": value if same_scope else None, "mismatched_fields": mismatches}
+
+
+def _binding_issue(expected, observation, *, after=False):
+    reason = observation["reason"]
+    if reason == "VERIFIED":
+        return None
+    if reason != "MISMATCH":
+        return "SERVICE_SNAPSHOT_UNVERIFIED"
+    if "environment" not in expected:
+        return "SERVICE_SNAPSHOT_CHANGED" if after else "SERVICE_SNAPSHOT_UNVERIFIED"
+    if after and observation["identity"] is not None and "deployment" in observation["mismatched_fields"]:
+        return "SERVICE_SNAPSHOT_CHANGED"
+    return "SERVICE_SNAPSHOT_MISMATCH"
+
+
 def _probe_service(spec, root, expected):
     buffers = {"stdout": bytearray(), "stderr": bytearray()}
     exit_code, reason = _execute(spec, root, buffers, phase="identity")
-    identity = None
-    if reason == "EXITED":
-        if exit_code != 0:
-            reason = "PROBE_EXIT"
-        else:
-            reason = "INVALID_IDENTITY"
-            try:
-                report = _parse_report(buffers["stdout"])
-            except (ValueError, RecursionError):
-                report = None
-            if isinstance(report, dict) and set(report) == {"service_identity"}:
-                value = report["service_identity"]
-                if (isinstance(value, dict) and value.keys() == expected.keys()
-                        and _matches(SERVICE_NAME, value["service"])
-                        and _matches(SHA256, value["deployment"]) and _matches(SHA256, value["snapshot"])):
-                    identity = value
-                    reason = "VERIFIED" if identity == expected else "MISMATCH"
-    return {"reason": reason, "identity": identity}
+    if reason != "EXITED":
+        return {"reason": reason, "identity": None}
+    if exit_code != 0:
+        return {"reason": "PROBE_EXIT", "identity": None}
+    try:
+        report = _parse_report(buffers["stdout"])
+    except (ValueError, RecursionError):
+        report = None
+    value = report["service_identity"] if isinstance(report, dict) and set(report) == {"service_identity"} else None
+    return _identity_observation(value, expected)
 
 
 def _external_execution(spec, root, snapshot, buffers, guard):
@@ -196,9 +220,11 @@ def _external_execution(spec, root, snapshot, buffers, guard):
         return None, "SERVICE_SNAPSHOT_UNVERIFIED", audit
     audit["expected"] = expected = {"service": binding["service"], "deployment": binding["deployment"],
                                     "snapshot": snapshot}
+    if "environment" in binding:
+        expected["environment"] = binding["environment"]
     audit["before"] = before = _probe_service(spec, root, expected)
     if before["reason"] != "VERIFIED":
-        reason = "OUTCOME_UNKNOWN" if before["reason"] == "OUTCOME_UNKNOWN" else "SERVICE_SNAPSHOT_UNVERIFIED"
+        reason = "OUTCOME_UNKNOWN" if before["reason"] == "OUTCOME_UNKNOWN" else _binding_issue(expected, before)
         return None, reason, audit
     issue = guard() if guard else None
     if issue:
@@ -250,21 +276,27 @@ def _case_rows(report, definitions, requested, preview_budget, layout_budget, ex
     for row in _rows(report["cases"]):
         case = _text(row["id"])
         seen = row.get("observed")
-        unbound = service_issue or (expected_identity is not None and row.get("service_identity") != expected_identity)
+        unbound = service_issue
+        attribution = {}
+        if expected_identity is not None:
+            identity = _identity_observation(row.get("service_identity"), expected_identity)
+            unbound = unbound or _binding_issue(expected_identity, identity)
+            if "environment" in expected_identity:
+                attribution = {"service_attribution": identity}
         if row.get("code") == "CHECKER_ERROR":
             if row.get("status") == "UNVERIFIED" and isinstance(seen, str) and seen.strip():
                 detail = "The checker reported an unattributed error." if unbound else _text(seen)[:OBSERVATION_LIMIT]
-                yield case, "UNVERIFIED", "CHECKER_ERROR", detail, {}
+                yield case, "UNVERIFIED", "CHECKER_ERROR", detail, attribution
             else:
                 yield case, "UNVERIFIED", "INVALID_CHECKER_ERROR", (
-                    "CHECKER_ERROR requires status UNVERIFIED and a non-empty observation."), {}
+                    "CHECKER_ERROR requires status UNVERIFIED and a non-empty observation."), attribution
             continue
         if unbound:
-            yield case, "UNVERIFIED", service_issue or "SERVICE_SNAPSHOT_UNVERIFIED", (
-                "The response could not be attributed to the submitted deployment."), {}
+            yield case, "UNVERIFIED", unbound, (
+                "The response could not be attributed to the submitted deployment."), attribution
             continue
         if not isinstance(seen, str) or not seen.strip():
-            yield case, "UNVERIFIED", "MISSING_OBSERVATION", "Checker supplied no observation.", {}
+            yield case, "UNVERIFIED", "MISSING_OBSERVATION", "Checker supplied no observation.", attribution
             continue
         status, code = statuses.get(row["status"], ("UNVERIFIED", "UNKNOWN_CASE_STATUS"))
         extra = _reported_metrics(row, definitions) if status in ("FAIL", "PASS") else {}
@@ -284,7 +316,7 @@ def _case_rows(report, definitions, requested, preview_budget, layout_budget, ex
                 extra["layout_evidence_issue"] = "INVALID_LAYOUT_EVIDENCE"
         elif status == "FAIL" and layout_budget is not None and "visual_evidence" in extra:
             extra["layout_evidence_issue"] = "LAYOUT_NOT_REPORTED"
-        yield case, status, code, _text(seen)[:OBSERVATION_LIMIT], extra
+        yield case, status, code, _text(seen)[:OBSERVATION_LIMIT], {**extra, **attribution}
 
 
 def _playwright_case(test):
@@ -371,7 +403,7 @@ def run_checker(spec: dict, cases: list[str], root: Path, *, browser_cases=None,
         expected_identity = service_audit["expected"]
         after = service_audit["after"]
         if after and after["reason"] not in ("VERIFIED", "OUTCOME_UNKNOWN"):
-            service_issue = "SERVICE_SNAPSHOT_CHANGED" if after["reason"] == "MISMATCH" else "SERVICE_SNAPSHOT_UNVERIFIED"
+            service_issue = _binding_issue(expected_identity, after, after=True)
             receipt["reason"] = service_issue
     for name, data in buffers.items():
         receipt[f"{name}_sha256"] = hashlib.sha256(data).hexdigest()

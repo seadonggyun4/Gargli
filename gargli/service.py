@@ -92,7 +92,9 @@ class Service:
         if any(spec["format"] == "playwright-browser" for spec in self.specs.values()):
             criteria["browser_adapter_version"] = 1
         if any("service_binding" in spec for spec in self.specs.values()):
-            criteria["service_binding_version"] = 1
+            criteria["service_binding_version"] = (
+                2 if any("environment" in spec.get("service_binding", {}) for spec in self.specs.values()) else 1
+            )
         # Reuse the frozen baseline read. Only inputs to the implicated command
         # (not other baselines or version labels) can release a checker review.
         for key, files in checker_files.items():

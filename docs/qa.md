@@ -95,6 +95,95 @@ An example checker entry follows. Substitute the actual deployment digest and in
 
 The [loopback regression fixture](../tests/test_gargli_external_service.py) includes a checker that reads identity from response metadata and covers mixed case outcomes. The same CLI and MCP submission entry points apply.
 
+### Record the source used by a deployment
+
+In the build job, freeze the checkout and capture the exact product paths selected by the QA configuration **before** running the build. The target inventory covers relative paths, ordinary file modes and file contents. Include the inputs the build actually consumes. Keep generated artifacts and evidence outside the target and baseline. The build job must use the captured checkout throughout the build.
+
+```sh
+gargli --config "$QA_CONFIG" build-capture --service equipment-api --environment dev \
+  --output "$EVIDENCE_DIR/build.json"
+```
+
+Retain the returned `capture_sha256` in the build system's protected job outputs. After the build, connect the capture to the artifact delivered by that job. For an image, use the exact raw manifest bytes and digest returned by the registry for the deployed manifest. For a static site, use the immutable release bundle and its SHA-256 from the delivery system.
+
+```sh
+gargli --config "$QA_CONFIG" deployment-bind --service equipment-api --environment dev --capture "$EVIDENCE_DIR/build.json" \
+  --capture-sha256 "$CAPTURE_SHA256" --kind oci-manifest \
+  --artifact "$RAW_IMAGE_MANIFEST" --deployed-digest "$REGISTRY_DIGEST" \
+  --output "$EVIDENCE_DIR/identity.json"
+```
+
+For static assets, replace `oci-manifest` with `static-bundle`, and supply the deployed bundle bytes and their digest. Both commands use fresh output paths. Use a distinct environment name and binding for production. For rolling deployments, retain a separate identity for each active release.
+
+Serve the generated `identity.json` envelope from metadata tied to that release. Keep it outside the bytes whose digest it contains. A CDN or API must also attribute **each observed response** to the release that served it, for example by attaching the identity from the selected backend or immutable asset revision. A shared header injected from the latest release alone cannot identify a cached response. The application, deployment system and trusted checker provide that provenance. Gargli itself does not deploy the artifact or authenticate a registry.
+
+Set `service_binding.environment` to the same name. The probe envelope and case identity now contain the four fields `service`, `environment`, `deployment` and `snapshot`. The existing three-field 0.7.0 contract still applies to bindings without an environment. In an environment-bound run, missing evidence yields `SERVICE_SNAPSHOT_UNVERIFIED`, conflicting identity yields `SERVICE_SNAPSHOT_MISMATCH`, and an observed switch of deployment in the same service and environment during a check yields `SERVICE_SNAPSHOT_CHANGED`.
+
+### Keep the records on the QA workstation
+
+Store run history, build captures and exports on the operator's workstation. The MCP server keeps its existing SQLite history at `.gargli/history.db` beside the selected local `gargli.json`. When the configuration and product checkout are in different directories, the configuration's `root` can point to the checkout. Keep using the same configuration and database for an existing task. The CLI's global `--state` selects an existing history at a custom path.
+
+From the local QA project, the following paths keep build, deployment and run records together:
+
+```sh
+(umask 077 && mkdir -p .gargli/builds .gargli/deployments .gargli/exports)
+```
+
+For each release, pass fresh paths such as `.gargli/builds/build-001.json` and `.gargli/deployments/release-001.json` to the build and deployment commands above. Put these directories under the local config or product project and outside its registered input trees. Deploy only the release identity metadata needed to attribute responses, for example through the delivery system's release metadata. The target server does not need the workstation's SQLite database, exported runs or per-run files.
+
+After a formal submission returns its run ID, inspect it or save its recorded result:
+
+```sh
+gargli --config "$QA_CONFIG" status "$RUN_ID"
+gargli --config "$QA_CONFIG" export-run "$RUN_ID" --output ".gargli/exports/$RUN_ID.json"
+```
+
+The export contains the stored contract, snapshot, verdict, items, receipts and reserved calls/seconds. It preserves an uncertain run with its original state. The export reports its SHA-256 and refuses to overwrite an existing file. Treat it as private project evidence because the stored observations can include product data. Export and status do not contact the tested service.
+
+### Inspect readiness before submission
+
+Run `gargli --config "$QA_CONFIG" preflight` or call `gargli_status({"preflight":true})`. The report identifies affected checklist items, unmet requirements, shortfalls in the next reservation and actions the operator can take. It inspects local evidence and registered inputs. It opens no service connection, executes no checker, and reserves no run or budget. Readiness describes the time of inspection. Official submission still checks current inputs, limits and deployment identity.
+
+The operator can declare prerequisites in the QA configuration by checklist item ID. For an external item that genuinely needs no account or fixture, explicitly use an empty requirements object. The service identity still needs fresh evidence. Keep the evidence file beside the protected configuration, outside the product target and baseline.
+
+```json
+{
+  "preflight": {
+    "evidence_file": "preflight-evidence.json",
+    "requirements": {
+      "EQ-01": {"role": "reviewer", "jurisdiction": "region-a", "fixture": "isolated-case"},
+      "EQ-02": {}
+    }
+  }
+}
+```
+
+Derive an offline summary from a trusted, independently obtained observation of the actual account scope, fixture and release. Use synthetic aliases. Do not put login details, tokens, account names, customer records or raw authentication responses in the file. The following template shows one item. Replace placeholders with actual digests and timezone-qualified observation times. Each required external item needs its own entry. The source digest is a traceable reference supplied by the operator; Gargli does not retrieve the referenced document or turn this summary into proof of a live login.
+
+```json
+{
+  "version": 1,
+  "task": "equipment-qa",
+  "contract": "<registered contract SHA-256>",
+  "snapshot": "<submitted inventory SHA-256>",
+  "observed_at": "<RFC3339 time>",
+  "expires_at": "<RFC3339 time, at most 24 hours after observation>",
+  "source_digest": "<SHA-256 of the trusted upstream evidence>",
+  "items": {
+    "EQ-01": {
+      "service_identity": {
+        "service": "equipment-api", "environment": "dev",
+        "deployment": "<artifact SHA-256>", "snapshot": "<submitted inventory SHA-256>"
+      },
+      "account": {"available": true, "role": "reviewer", "jurisdiction": "region-a"},
+      "fixture": {"available": true, "id": "isolated-case", "synthetic": true, "isolated": true}
+    }
+  }
+}
+```
+
+Changing a registered policy requires the ordinary operator review. Refreshing the observation file at its selected path does not change that policy. A local checker without declared prerequisites can be assessed using its registered inputs and budgets alone. Where a prior submission exists for the same contract and snapshot, inspect that recorded run before requesting another check. Only the normal submission transaction can reserve a fresh run.
+
 ## Check a screen or a visual reference
 
 For a rendered page, select `playwright-browser` and add a `browser` object to the checklist item. Register the screen, state, viewport in CSS pixels and the project-relative main document under `target`. To compare the rendered viewport, also register a PNG path under `baseline` as the item's `reference`. A registered reference always requires a screenshot. The command and the exact Playwright title come from the same checklist and config used by the CLI and MCP. [Example checklist](../examples/browser/checklist.json) · [Checker configuration](../examples/browser/gargli.json)
