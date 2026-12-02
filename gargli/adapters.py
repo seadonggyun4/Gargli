@@ -1,4 +1,4 @@
-"""Execute a locally configured QA command once and bind its output to named cases.
+"""Run a locally configured checker and bind its observations to named cases.
 
 The operator trusts the checker and its working directory. The child is not
 sandboxed by this module. Reports are read only from this invocation's stdout.
@@ -24,8 +24,15 @@ from .browser import PIXEL_METRIC, browser_result
 ADAPTER_VERSION = 1
 FORMATS = {"cases-json", "playwright-json", "playwright-browser"}
 OUTPUT_LIMIT = 4 * 1024 * 1024  # Combined stdout and stderr, before parsing.
+IDENTITY_OUTPUT_LIMIT = 4096
+SERVICE_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}")
+SHA256 = re.compile(r"[0-9a-f]{64}")
 OBSERVATION_LIMIT = 2048
 CHECKER_FAULT_CODES = {"CHECKER_ERROR", "INVALID_CHECKER_ERROR", "INVALID_REPORT", "LAUNCH_ERROR"}
+
+
+def _matches(pattern, value):
+    return isinstance(value, str) and pattern.fullmatch(value) is not None
 
 
 def _finite_number(value):
@@ -49,6 +56,17 @@ def _validate_metrics(definitions):
 def validate_checker(spec):
     if not isinstance(spec, dict) or not isinstance(spec.get("format"), str) or not spec["format"]:
         raise ValueError("checker needs a report format")
+    if "service_binding" in spec:
+        binding = spec["service_binding"]
+        if (spec.get("target_mode") != "external-service" or spec["format"] != "cases-json"
+                or not isinstance(binding, dict)
+                or set(binding) != {"service", "deployment", "probe_timeout_seconds"}):
+            raise ValueError("service_binding requires a cases-json external-service checker and exact identity fields")
+        if not _matches(SERVICE_NAME, binding["service"]) or not _matches(SHA256, binding["deployment"]):
+            raise ValueError("service_binding needs a service identifier and an immutable lowercase SHA-256 deployment")
+        timeout = binding["probe_timeout_seconds"]
+        if type(timeout) is not int or not 1 <= timeout <= 30:
+            raise ValueError("probe_timeout_seconds must be an integer between 1 and 30")
     if "progress_metrics" in spec:
         if spec["format"] != "cases-json":
             raise ValueError("custom progress_metrics require a cases-json checker")
@@ -65,7 +83,7 @@ def validate_checker(spec):
         raise ValueError("timeout_seconds must be an integer between 1 and 300")
 
 
-def _capture(child, deadline, buffers):
+def _capture(child, deadline, buffers, limit):
     size = 0
     with selectors.DefaultSelector() as selector:
         for name, stream in (("stdout", child.stdout), ("stderr", child.stderr)):
@@ -75,14 +93,14 @@ def _capture(child, deadline, buffers):
             if remaining <= 0:
                 return "TIMEOUT"
             for key, _ in selector.select(remaining):
-                chunk = os.read(key.fd, 65536)
+                chunk = os.read(key.fd, min(65536, limit - size + 1))
                 if not chunk:
                     selector.unregister(key.fd)
                     continue
-                room = OUTPUT_LIMIT - size
+                room = limit - size
                 buffers[key.data].extend(chunk[:room])
                 size += len(chunk)
-                if size > OUTPUT_LIMIT:
+                if size > limit:
                     return "OUTPUT_LIMIT"
     try:
         child.wait(timeout=max(0, deadline - time.monotonic()))
@@ -105,10 +123,14 @@ def _stop_group(child):
     return True
 
 
-def _execute(spec, root, buffers):
+def _execute(spec, root, buffers, *, phase=None):
     if os.name != "posix":
         return None, "UNSUPPORTED_PLATFORM"
     env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "TMPDIR") if k in os.environ}
+    if phase is not None:
+        env["GARGLI_SERVICE_PHASE"] = phase
+    is_probe = phase == "identity"
+    timeout = spec["service_binding"]["probe_timeout_seconds"] if is_probe else spec.get("timeout_seconds", 30)
     started = time.monotonic()
     try:
         child = subprocess.Popen(spec["argv"], cwd=root, env=env, start_new_session=True,
@@ -116,7 +138,7 @@ def _execute(spec, root, buffers):
     except OSError:
         return None, "LAUNCH_ERROR"
     try:
-        reason = _capture(child, started + spec.get("timeout_seconds", 30), buffers)
+        reason = _capture(child, started + timeout, buffers, IDENTITY_OUTPUT_LIMIT if is_probe else OUTPUT_LIMIT)
     finally:
         try:
             stopped = child.returncode is not None or _stop_group(child)
@@ -137,6 +159,59 @@ def _unique_fields(pairs):
             raise ValueError("duplicate JSON field")
         obj[name] = value
     return obj
+
+
+def _parse_report(data):
+    return json.loads(data.decode("utf-8"), object_pairs_hook=_unique_fields, parse_constant=_reject_constant)
+
+
+def _probe_service(spec, root, expected):
+    buffers = {"stdout": bytearray(), "stderr": bytearray()}
+    exit_code, reason = _execute(spec, root, buffers, phase="identity")
+    identity = None
+    if reason == "EXITED":
+        if exit_code != 0:
+            reason = "PROBE_EXIT"
+        else:
+            reason = "INVALID_IDENTITY"
+            try:
+                report = _parse_report(buffers["stdout"])
+            except (ValueError, RecursionError):
+                report = None
+            if isinstance(report, dict) and set(report) == {"service_identity"}:
+                value = report["service_identity"]
+                if (isinstance(value, dict) and value.keys() == expected.keys()
+                        and _matches(SERVICE_NAME, value["service"])
+                        and _matches(SHA256, value["deployment"]) and _matches(SHA256, value["snapshot"])):
+                    identity = value
+                    reason = "VERIFIED" if identity == expected else "MISMATCH"
+    return {"reason": reason, "identity": identity}
+
+
+def _external_execution(spec, root, snapshot, buffers, guard):
+    """A trusted checker observes the actual deployment; expected identity is never sent to it."""
+    binding = spec.get("service_binding")
+    audit = {"expected": None, "before": None, "after": None}
+    if binding is None or not _matches(SHA256, snapshot):
+        return None, "SERVICE_SNAPSHOT_UNVERIFIED", audit
+    audit["expected"] = expected = {"service": binding["service"], "deployment": binding["deployment"],
+                                    "snapshot": snapshot}
+    audit["before"] = before = _probe_service(spec, root, expected)
+    if before["reason"] != "VERIFIED":
+        reason = "OUTCOME_UNKNOWN" if before["reason"] == "OUTCOME_UNKNOWN" else "SERVICE_SNAPSHOT_UNVERIFIED"
+        return None, reason, audit
+    issue = guard() if guard else None
+    if issue:
+        return None, issue, audit
+    exit_code, reason = _execute(spec, root, buffers, phase="check")
+    if reason == "EXITED":
+        issue = guard() if guard else None
+        if issue:
+            return exit_code, issue, audit
+        audit["after"] = _probe_service(spec, root, expected)
+        if audit["after"]["reason"] == "OUTCOME_UNKNOWN":
+            return exit_code, "OUTCOME_UNKNOWN", audit
+    return exit_code, reason, audit
 
 
 def _rows(value):
@@ -168,19 +243,25 @@ def _reported_metrics(row, definitions):
     return {"progress_metrics": metrics} if metrics else {}
 
 
-def _case_rows(report, definitions, requested, preview_budget, layout_budget):
+def _case_rows(report, definitions, requested, preview_budget, layout_budget, expected_identity=None, service_issue=None):
     statuses = {"PASS": ("PASS", "CASE_PASSED"), "FAIL": ("FAIL", "CASE_FAILED"),
                 "SKIP": ("UNVERIFIED", "CASE_SKIPPED"), "UNVERIFIED": ("UNVERIFIED", "CASE_UNVERIFIED"),
                 "NEEDS_JUDGMENT": ("NEEDS_JUDGMENT", "NEEDS_JUDGMENT")}
     for row in _rows(report["cases"]):
         case = _text(row["id"])
         seen = row.get("observed")
+        unbound = service_issue or (expected_identity is not None and row.get("service_identity") != expected_identity)
         if row.get("code") == "CHECKER_ERROR":
             if row.get("status") == "UNVERIFIED" and isinstance(seen, str) and seen.strip():
-                yield case, "UNVERIFIED", "CHECKER_ERROR", _text(seen)[:OBSERVATION_LIMIT], {}
+                detail = "The checker reported an unattributed error." if unbound else _text(seen)[:OBSERVATION_LIMIT]
+                yield case, "UNVERIFIED", "CHECKER_ERROR", detail, {}
             else:
                 yield case, "UNVERIFIED", "INVALID_CHECKER_ERROR", (
                     "CHECKER_ERROR requires status UNVERIFIED and a non-empty observation."), {}
+            continue
+        if unbound:
+            yield case, "UNVERIFIED", service_issue or "SERVICE_SNAPSHOT_UNVERIFIED", (
+                "The response could not be attributed to the submitted deployment."), {}
             continue
         if not isinstance(seen, str) or not seen.strip():
             yield case, "UNVERIFIED", "MISSING_OBSERVATION", "Checker supplied no observation.", {}
@@ -263,7 +344,7 @@ def _case(status, code, observed, evidence):
 
 
 def run_checker(spec: dict, cases: list[str], root: Path, *, browser_cases=None, browser_hashes=None,
-                preview_budget=None, layout_budget=None) -> dict:
+                preview_budget=None, layout_budget=None, service_snapshot=None, service_guard=None) -> dict:
     """Project selected cases from one invocation, plus its shared execution receipt."""
     validate_checker(spec)
     if preview_budget is None:
@@ -273,13 +354,25 @@ def run_checker(spec: dict, cases: list[str], root: Path, *, browser_cases=None,
     started_at = datetime.now(timezone.utc).isoformat()
     clock_start = time.monotonic()
     buffers = {"stdout": bytearray(), "stderr": bytearray()}
-    if spec["format"] in FORMATS:
+    service_audit = None
+    if spec.get("target_mode") == "external-service":
+        exit_code, reason, service_audit = _external_execution(spec, root, service_snapshot, buffers, service_guard)
+    elif spec["format"] in FORMATS:
         exit_code, reason = _execute(spec, root, buffers)
     else:
         exit_code, reason = None, "UNSUPPORTED_CHECKER"
     receipt = {"adapter_version": ADAPTER_VERSION, "format": spec["format"], "exit_code": exit_code,
                "reason": reason, "outcome_unknown": reason == "OUTCOME_UNKNOWN",
                "started_at": started_at, "elapsed_seconds": time.monotonic() - clock_start}
+    expected_identity = None
+    service_issue = None
+    if service_audit is not None:
+        receipt["service_binding"] = service_audit
+        expected_identity = service_audit["expected"]
+        after = service_audit["after"]
+        if after and after["reason"] not in ("VERIFIED", "OUTCOME_UNKNOWN"):
+            service_issue = "SERVICE_SNAPSHOT_CHANGED" if after["reason"] == "MISMATCH" else "SERVICE_SNAPSHOT_UNVERIFIED"
+            receipt["reason"] = service_issue
     for name, data in buffers.items():
         receipt[f"{name}_sha256"] = hashlib.sha256(data).hexdigest()
         receipt[f"{name}_bytes_captured"] = len(data)
@@ -287,12 +380,12 @@ def run_checker(spec: dict, cases: list[str], root: Path, *, browser_cases=None,
     selected = {}
     if reason == "EXITED":
         try:
-            report = json.loads(buffers["stdout"].decode("utf-8"), object_pairs_hook=_unique_fields,
-                                parse_constant=_reject_constant)
+            report = _parse_report(buffers["stdout"])
             requested = set(cases)
             if spec["format"] == "cases-json":
                 diagnostics = (layout_budget or layout.Budget()) if spec.get("layout_diagnostics") else None
-                rows = _case_rows(report, spec.get("progress_metrics"), requested, preview_budget, diagnostics)
+                rows = _case_rows(report, spec.get("progress_metrics"), requested, preview_budget, diagnostics,
+                                  expected_identity, service_issue)
             else:
                 bindings = (browser_cases or {}) if spec["format"] == "playwright-browser" else None
                 rows = _playwright_rows(report, requested, bindings, root, browser_hashes, preview_budget)
@@ -310,12 +403,16 @@ def run_checker(spec: dict, cases: list[str], root: Path, *, browser_cases=None,
                     extra.pop("progress_metrics", None)
                     extra.pop("visual_evidence", None)
                     extra.pop("visual_evidence_issue", None)
-                selected[case] = {**_case(status, code, observed, evidence), **extra}
+                case_evidence = "" if code.startswith("SERVICE_SNAPSHOT_") else evidence
+                selected[case] = {**_case(status, code, observed, case_evidence), **extra}
         except (ValueError, TypeError, KeyError, AttributeError, RecursionError):
             reason = receipt["reason"] = "INVALID_REPORT"
             selected.clear()  # A partial or ambiguous report cannot certify any case.
-    if reason == "EXITED":
+    if service_issue and reason == "EXITED":
+        missing = _case("UNVERIFIED", service_issue, "The deployment could not be verified after the check.", "")
+    elif reason == "EXITED":
         missing = _case("UNVERIFIED", "CASE_MISSING", "Checker returned no result for this case.", evidence)
     else:
-        missing = _case("UNVERIFIED", reason, f"No usable case report ({reason}).", evidence)
+        missing = _case("UNVERIFIED", reason, f"No usable case report ({reason}).",
+                        "" if reason.startswith("SERVICE_SNAPSHOT_") or reason == "OUTCOME_UNKNOWN" else evidence)
     return {"cases": {c: selected.get(c, missing) for c in cases}, "receipt": receipt}

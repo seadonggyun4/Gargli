@@ -91,6 +91,8 @@ class Service:
         # Enabling its execution requires a new registration under explicit review.
         if any(spec["format"] == "playwright-browser" for spec in self.specs.values()):
             criteria["browser_adapter_version"] = 1
+        if any("service_binding" in spec for spec in self.specs.values()):
+            criteria["service_binding_version"] = 1
         # Reuse the frozen baseline read. Only inputs to the implicated command
         # (not other baselines or version labels) can release a checker review.
         for key, files in checker_files.items():
@@ -230,7 +232,7 @@ class Service:
             elif (requirements != {"case_result"}
                   and not (browser and "reference" in browser and requirements == {"case_result", "screenshot"})):
                 code = "UNSUPPORTED_EVIDENCE"
-            elif spec["target_mode"] == "external-service":
+            elif spec["target_mode"] == "external-service" and "service_binding" not in spec:
                 code = "SERVICE_SNAPSHOT_UNVERIFIED"
             elif not criteria["programs"][key]:
                 code = "RUNNER_UNAVAILABLE"
@@ -241,7 +243,15 @@ class Service:
         return cases, unsupported
 
     def _reservation(self, cases):
-        return sum(self.specs[key].get("timeout_seconds", 30) for key in cases)
+        calls = len(cases)
+        seconds = 0
+        for key in cases:
+            spec = self.specs[key]
+            seconds += spec.get("timeout_seconds", 30)
+            if "service_binding" in spec:
+                calls += 2
+                seconds += 2 * spec["service_binding"]["probe_timeout_seconds"]
+        return calls, seconds
 
     def _time_budget(self, signature, frozen, issue, *, include_changes=False):
         budget = self.history.time_budget(self.task, include_changes=include_changes)
@@ -250,8 +260,8 @@ class Service:
         if issue:
             return {**budget, "required_calls": None, "required_seconds": None, "shortfall_seconds": None}
         cases, _ = self._plan(frozen)
-        required = self._reservation(cases)
-        return {**budget, "required_calls": len(cases), "required_seconds": required,
+        calls, required = self._reservation(cases)
+        return {**budget, "required_calls": calls, "required_seconds": required,
                 "shortfall_seconds": max(0, required - budget["remaining_seconds"])}
 
     def submit(self, signature, snapshot, request):
@@ -266,8 +276,8 @@ class Service:
             return self._refusal("STALE", "TARGET_CHANGED")
         cases, unsupported = self._plan(frozen)
         # The contract already binds environment, commands, baselines and runner bytes.
-        fresh, run = self.history.begin(self.task, head, request, target, calls=len(cases),
-                                        seconds=self._reservation(cases))
+        calls, seconds = self._reservation(cases)
+        fresh, run = self.history.begin(self.task, head, request, target, calls=calls, seconds=seconds)
         if not fresh:
             return self.status(run["run_id"])
         started = now()
@@ -276,19 +286,32 @@ class Service:
         layout_budget = layout.Budget()
         uncertain = False
         change = None
+
+        def service_guard():
+            # A probe is a separate process. Recheck the registered inputs before
+            # dispatching the next phase, even if the deployment itself matched.
+            if self.history.contract(self.task)[0] != head:
+                return "CONTRACT_CHANGED"
+            observed, issue = self._current(frozen)
+            if issue or observed != target:
+                return issue or "TARGET_CHANGED"
+            return None
+
         for key, selected in cases.items():
             if self.history.contract(self.task)[0] != head:
                 change = "CONTRACT_CHANGED"
                 break
             spec = self.specs[key]
-            browser_options = {}
+            options = {}
             hashes = None
             if spec["format"] == "playwright-browser":
                 # Bind observations to the exact bytes used in this snapshot. A checker
                 # can edit and restore product files within a single invocation.
                 hashes = {view[field]: None for view in selected.values()
                           for field in ("target", "reference") if field in view}
-                browser_options = {"browser_cases": selected, "browser_hashes": hashes}
+                options = {"browser_cases": selected, "browser_hashes": hashes}
+            elif "service_binding" in spec:
+                options = {"service_snapshot": target, "service_guard": service_guard}
             checker_digest = {key: None}
             observed_target, issue = self._current(frozen, selected_files=hashes, checker_digests=checker_digest)
             if issue or observed_target != target:
@@ -296,11 +319,15 @@ class Service:
                 break
             binary = frozen["criteria"]["programs"][key][0]
             reports[key] = run_checker({**spec, "argv": [binary, *spec["argv"][1:]]}, list(selected),
-                                       self.root, preview_budget=preview_budget, layout_budget=layout_budget, **browser_options)
+                                       self.root, preview_budget=preview_budget, layout_budget=layout_budget, **options)
             if any(case["code"] in CHECKER_FAULT_CODES for case in reports[key]["cases"].values()):
                 reports[key]["receipt"]["checker_input_digest"] = checker_digest[key]
                 reports[key]["receipt"]["checker_review_files"] = sorted(spec.get("review_files", ()))
-            if reports[key]["receipt"]["reason"] == "OUTCOME_UNKNOWN":
+            reason = reports[key]["receipt"]["reason"]
+            if reason in {"CONTRACT_CHANGED", "TARGET_CHANGED", "TARGET_UNAVAILABLE", "CHECKER_CHANGE_REVIEW_REQUIRED"}:
+                change = reason
+                break
+            if reason == "OUTCOME_UNKNOWN":
                 uncertain = True
                 break
         rows = []
@@ -343,6 +370,8 @@ class Service:
                   "feedback": feedback(rows),
                   "receipts": {k: {**v["receipt"], "checker_version": self.specs[k]["version"]}
                                for k, v in reports.items()}}
+        if any("service_binding" in report["receipt"] for report in reports.values()):
+            result["service_observation_scope"] = "during_run_only"
         if "repair_policy" in frozen and self.history.preview_best(run["run_id"], result, uncertain,
                                                                    include_coverage=True):
             try:

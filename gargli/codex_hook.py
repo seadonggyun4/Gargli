@@ -91,6 +91,9 @@ def stop_response(event, config_path, contract):
             code = cause if isinstance(cause, str) and re.fullmatch(r"[A-Z_]{1,64}", cause) else "UNRESOLVED"
             return _notice(f"QA stopped ({code}). Report the blocker. Do not replay the submission.")
         if status["next_action"] == "report" and status["current_verdict"] == "PASSED":
+            if status["result"].get("service_observation_scope") == "during_run_only":
+                return _notice(f"Verified {limit}/{limit} registered QA items during run {run_id}. "
+                               "Report external results for the recorded deployment and inspection time.")
             return _notice(f"Verified {limit}/{limit} registered QA items on the current snapshot.")
         if status["time_budget"]["shortfall_seconds"]:
             return _time_budget_notice(status["time_budget"])

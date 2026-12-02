@@ -24,6 +24,8 @@ Hosts may prefix the three tool names with the connection name. Protocol-level s
 
 For a screen check, include the optional `browser` descriptor on the relevant checklist item at registration. A visual comparison also needs an operator-provided PNG reference. Use the same submission and status calls. Item results and feedback carry the observed browser context and its evidence digests when available. [Browser and visual checks](qa.md#check-a-screen-or-a-visual-reference)
 
+A configured external-service checker uses the same three tools. The operator selects the service and deployment digest; submit checks identity before and after the inspection and verifies each returned case. For results marked `service_observation_scope: during_run_only`, report the recorded deployment and inspection time. Status and duplicate requests read that run without probing the endpoint. [External deployment contract](qa.md#verify-an-external-deployment)
+
 ## Read a repair response
 
 Read `current_verdict` and `next_action` before choosing an edit. Top-level `repair_guidance` names the submission, its comparison run and the remaining repair budget. For `revise`, inspect `focus_items` in order. A lost passing case comes first, followed by measured regressions. `restore_items` identifies the lost passes and `protect_items` identifies cases passing in this snapshot. A metric delta is current minus comparison value in the metric's own unit. For a `minimize` metric, a positive delta is worse. A delta beyond the finite number range is returned as a `change_decimal` string with `change=null`.

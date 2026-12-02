@@ -162,7 +162,7 @@ def settings(path):
     for key, spec in config["checkers"].items():
         word(key)
         fields(spec, ("format", "argv", "version", "target_mode"),
-               ("timeout_seconds", "progress_metrics", "review_files", "layout_diagnostics"))
+               ("timeout_seconds", "progress_metrics", "review_files", "layout_diagnostics", "service_binding"))
         word(spec["version"])
         if "review_files" in spec:
             for file in strings(spec["review_files"]):

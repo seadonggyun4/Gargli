@@ -41,6 +41,10 @@ flowchart TD
 | Run history and checkpoints | SQLite records the contract, submissions and results. Separate file checkpoints preserve recoverable target snapshots. [History](gargli/history.py) · [Checkpoints](gargli/checkpoints.py) |
 | Bounded feedback loop | Gargli compares individual items with the best retained run and returns evidence for the next edit. Stale or uncertain results, stalled progress and exhausted budgets can stop the loop. [Progress](gargli/progress.py) · [Repair guidance](gargli/guidance.py) |
 
+## Gargli 0.7.0 · Checking an external deployment
+
+A trusted checker can now tie each result to the deployed build and the submitted source snapshot. Gargli checks deployment identity before and after the run. Cases without matching evidence stay unverified, and independent checks keep their results. [Configure a service checker](docs/qa.md#verify-an-external-deployment)
+
 ## Gargli 0.6.0 · Diagnosing layout failures
 
 When a trusted browser checker supplies DOM measurements for the exact screenshots it scored, Gargli can show Codex or Claude which element changed size, where text wrapped, and how the parent positioned it. The feedback separates measurements from possible causes and flags an identical rendered image across changed submissions. The agent can then check whether an edit affected the failing screen. [Layout diagnostics](docs/qa.md#supply-dom-measurements-for-a-layout-failure)

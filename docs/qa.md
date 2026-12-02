@@ -42,9 +42,9 @@ For a persistent project, run the same commands against its config. The default 
 
 Use [the example configuration](../examples/login/gargli.json) and [checklist](../examples/login/checklist.json) as templates.
 
-- The operator sets the project root, task identity, environment label, target paths, baseline paths, and each checker's exact argument list, format, version, target mode and timeout. Each command runs once per fresh submission with the project root as its working directory.
+- The operator sets the project root, task identity, environment label, target paths, baseline paths, and each checker's exact argument list, format, version, target mode and timeout. Each selected checker runs from the project root. A bound external checker also runs two identity probes.
 - Put product inputs under `target`. Put test scripts, expectations, runner configuration, lockfiles, mocks, reference data and relevant transitive test inputs under `baseline`. Directories include their descendants and untracked files. Keep generated reports, bytecode, dependencies and history outside these inventories. Up to 20,000 entries and 256 MiB per inventory are supported.
-- The operator is responsible for dependency coverage, the trusted runner and its actual execution environment. For `local-process`, the command must test the specified checkout or start its own target from it. An existing service with an unproven deployment snapshot uses `external-service` and yields `UNVERIFIED`.
+- The operator is responsible for dependency coverage, the trusted runner and its actual execution environment. For `local-process`, the command must test the specified checkout or start its own target from it. For a running service, use `external-service` and review its [deployment binding](#verify-an-external-deployment). An unbound checker stays unverified and makes no calls.
 - Each checklist item names its basis, expectation, checker, exact case and required evidence. Use `["case_result"]` for command and behavior checks. A browser item with a registered reference can also request `"screenshot"`. The checker reports observations and the agent decides how to repair the target.
 - Commands execute with the local OS user's permissions. Run project code only in an environment approved for it. Process timeout and captured-output limits apply to the checker. Gargli provides no OS sandbox.
 
@@ -65,6 +65,35 @@ Preserve the case code through any reporting wrapper. A wrong computed amount or
 If a command imports helper files, register them in its checker configuration before the run, for example `"review_files": ["checks/behavior.cjs"]`. Each path must be a regular file in the declared baseline. After correcting an implicated checker input, the operator runs the existing `revise` command with the previous contract and a reason. Keep the declared helper paths fixed for that review. A change only to the product, checklist wording or checker version label leaves the stop in force. The next submission remains subject to the task's existing limits.
 
 **Playwright Test.** Install the project's Node and Playwright dependencies separately. Select `playwright-json` and configure the existing runner with the JSON reporter writing to stdout, for example `["./node_modules/.bin/playwright", "test", "--reporter=json", "--workers=1", "--retries=0"]`. Bind an item to an exact, unique test title. Multiple projects with the same title, flaky or retried tests, and skipped tests do not supply a passing case. Browser tests additionally need the browsers required by the project. Report import from an earlier run is unsupported.
+
+## Verify an external deployment
+
+For each independently deployed service, configure a trusted `cases-json` checker. The operator selects its endpoint and transport in the checker’s registered configuration. For example, a deployment pipeline can record the immutable image or release-manifest SHA-256 together with the Gargli inventory digest of the source it built. The running service must expose trustworthy evidence of that mapping. An editable version label or a healthy endpoint cannot establish it.
+
+An example checker entry follows. Substitute the actual deployment digest and include the checker, its endpoint selection and relevant dependencies in the reviewed baseline.
+
+```json
+{
+  "format": "cases-json",
+  "argv": ["python3", "checks/service_checks.py"],
+  "version": "1",
+  "target_mode": "external-service",
+  "timeout_seconds": 30,
+  "service_binding": {
+    "service": "equipment-api",
+    "deployment": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "probe_timeout_seconds": 5
+  }
+}
+```
+
+1. With `GARGLI_SERVICE_PHASE=identity`, the checker reads deployment metadata from the selected service and prints exactly one JSON object, then exits successfully. Its only field is `service_identity`, an object with `service`, `deployment` and `snapshot`. The service name and deployment digest must match the operator’s binding. The reported snapshot must equal the submitted Gargli target inventory SHA-256. Each probe has its own 1–30 second timeout and a combined 4 KiB output limit.
+2. On a match, Gargli invokes the same command with `GARGLI_SERVICE_PHASE=check`. Each product observation carries its own `service_identity` alongside the ordinary case ID, status and observation. Derive it from the actual response or other trusted provenance covering that case. In a multi-request case, confirm the same identity for every response used in its verdict. Leave the case unverified when the endpoint, replica or dependency that produced its result cannot be identified. Copying the expected configuration or the earlier probe into every result cannot establish provenance.
+3. After the checker exits, Gargli probes again. If its identity changed or cannot be read, product observations from that checker become `UNVERIFIED`; independent checkers keep their results. When both probes match, only cases lacking matching evidence lose their product verdict. Missing evidence prevents an overall pass; a verified product failure remains visible even alongside an unverified sibling. An unsettled process outcome retains the existing `OUTCOME_UNKNOWN` stop.
+
+`result.receipts[checker].service_binding` records the expected identity and the outcome of each probe. `result.service_observation_scope` is `during_run_only`. Reading status or repeating a submitted contract and snapshot returns the recorded observation without contacting the service. To inspect a new deployment, review its binding and use the existing contract revision workflow. Existing task limits and history continue to apply. A fresh reservation for the example costs three calls and 40 seconds.
+
+The [loopback regression fixture](../tests/test_gargli_external_service.py) includes a checker that reads identity from response metadata and covers mixed case outcomes. The same CLI and MCP submission entry points apply.
 
 ## Check a screen or a visual reference
 

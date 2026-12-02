@@ -53,8 +53,9 @@ TOOLS = [
         "description": "Read only. With no arguments, return the active contract and current target "
                        "snapshot for submission, with the task's time budget and cost of a fresh reservation. "
                        "With run_id or request_id, return that run and "
-                       "its current verdict. After a lost submit response, look up the original "
-                       "request_id and stop if the outcome is uncertain.",
+                       "its verdict for the registered snapshot. External deployment observations apply only "
+                       "to the recorded run; status does not contact the service. After a lost submit response, "
+                       "look up the original request_id and stop if the outcome is uncertain.",
         "inputSchema": {**_object({"run_id": _TEXT, "request_id": _TEXT}), "maxProperties": 1},
         "annotations": {"readOnlyHint": True},
     },
