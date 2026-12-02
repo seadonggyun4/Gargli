@@ -1,8 +1,8 @@
 [project]
 name = "gargli-plugin-runtime"
-version = "0.7.0"
+version = "0.8.0"
 requires-python = ">=3.11"
-dependencies = ["gargli==0.7.0"]
+dependencies = ["gargli==0.8.0"]
 
 [tool.uv.sources]
-gargli = { git = "https://github.com/seadonggyun4/Gargli.git", rev = "685535a4bf99df2a51c222eac5ee1dcb5f43d9c8" }
+gargli = { git = "https://github.com/seadonggyun4/Gargli.git", rev = "ed66eaf3b85fe21ee87268d250542daf54a2e383" }
