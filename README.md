@@ -5,13 +5,13 @@
   </picture>
 </p>
 
-<h1 align="center">
-  Gargli
+<h1 align="center">Gargli</h1>
 
-  [![Alpha](https://img.shields.io/badge/status-alpha-orange)](docs/conformance.md)
-  [![Agents](https://img.shields.io/badge/agents-Codex%20%7C%20Claude-327866)](docs/agent-session.md)
-  [한국어 문서](README.ko.md)
-</h1>
+<p align="center">
+  <img src="https://img.shields.io/badge/status-alpha-orange" alt="Alpha status">
+  <a href="docs/mcp.md"><img src="https://img.shields.io/badge/agents-Codex%20%7C%20Claude-327866" alt="Agent guide for Codex and Claude"></a>
+  <a href="README.ko.md"><img src="https://img.shields.io/badge/docs-%ED%95%9C%EA%B5%AD%EC%96%B4-blue" alt="한국어 문서"></a>
+</p>
 
 **Your little QA gargoyle.** Gargli uses browser checks and the project's existing tests to compare what was built with what was requested. Each checklist item reports the expected behavior and the observed result.
 

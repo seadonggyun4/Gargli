@@ -5,9 +5,13 @@
   </picture>
 </p>
 
-# Gargli
+<h1 align="center">Gargli</h1>
 
-[English](README.md)
+<p align="center">
+  <img src="https://img.shields.io/badge/status-alpha-orange" alt="개발 상태 알파">
+  <a href="docs/mcp.md"><img src="https://img.shields.io/badge/agents-Codex%20%7C%20Claude-327866" alt="Codex와 Claude 사용 안내"></a>
+  <a href="README.md"><img src="https://img.shields.io/badge/docs-English-blue" alt="English documentation"></a>
+</p>
 
 **Your little QA gargoyle.** 가글리는 브라우저 검사와 프로젝트의 기존 테스트를 이용해 요청한 내용이 실제로 구현됐는지 확인합니다. 체크리스트 항목마다 기대한 동작과 관찰한 결과를 돌려줍니다.
 
