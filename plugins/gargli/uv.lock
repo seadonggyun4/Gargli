@@ -4,16 +4,16 @@ requires-python = ">=3.11"
 
 [[package]]
 name = "gargli"
-version = "0.6.0"
-source = { git = "https://github.com/seadonggyun4/Gargli.git?rev=65e8f724cdadc4d59d752681a0b78f7b62595fb1#65e8f724cdadc4d59d752681a0b78f7b62595fb1" }
+version = "0.7.0"
+source = { git = "https://github.com/seadonggyun4/Gargli.git?rev=685535a4bf99df2a51c222eac5ee1dcb5f43d9c8#685535a4bf99df2a51c222eac5ee1dcb5f43d9c8" }
 
 [[package]]
 name = "gargli-plugin-runtime"
-version = "0.6.0"
+version = "0.7.0"
 source = { virtual = "." }
 dependencies = [
     { name = "gargli" },
 ]
 
 [package.metadata]
-requires-dist = [{ name = "gargli", git = "https://github.com/seadonggyun4/Gargli.git?rev=65e8f724cdadc4d59d752681a0b78f7b62595fb1" }]
+requires-dist = [{ name = "gargli", git = "https://github.com/seadonggyun4/Gargli.git?rev=685535a4bf99df2a51c222eac5ee1dcb5f43d9c8" }]
