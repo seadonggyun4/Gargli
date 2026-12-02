@@ -7,13 +7,13 @@
 
 <h1 align="center">
   Gargli
+
+  [![Alpha](https://img.shields.io/badge/status-alpha-orange)](docs/conformance.md)
+  [![Agents](https://img.shields.io/badge/agents-Codex%20%7C%20Claude-327866)](docs/agent-session.md)
+  [한국어 문서](README.ko.md)
 </h1>
 
 **Your little QA gargoyle.** Gargli uses browser checks and the project's existing tests to compare what was built with what was requested. Each checklist item reports the expected behavior and the observed result.
-
-[![Alpha](https://img.shields.io/badge/status-alpha-orange)](docs/conformance.md)
-[![Agents](https://img.shields.io/badge/agents-Codex%20%7C%20Claude-327866)](docs/agent-session.md)
-[한국어 문서](README.ko.md)
 
 ## QA priorities
 
