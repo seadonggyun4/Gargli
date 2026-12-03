@@ -20,8 +20,6 @@
 1. **Frontend design and requirements.** The agent turns the HTML mockup and product brief into a checklist. Check the rendered page against the design at the specified screen sizes, and exercise the interactions and states required by the brief.
 2. **Source implementation.** Run the project's existing tests on the submitted code to verify individual requirements. For example, an invalid login should return HTTP 401 without issuing a session cookie.
 
-For UI projects, connect the original brief and HTML prototype to add required design comparisons. Explicit CMS exclusions apply across checks and repairs. A retained content mismatch blocks completion even when every functional check passes. [Design scope and setup](docs/design-scope.md)
-
 ## Architecture and design patterns
 
 Gargli is a modular Python application that runs locally. The CLI and MCP server share one QA service. In a development conversation, Codex or Claude edits the product and Gargli checks each submitted version against the registered criteria.
@@ -42,6 +40,10 @@ flowchart TD
 | Checker adapters | Adapters translate project test results and Playwright reports into per-item observations. A case with no observed result stays unverified. [Adapters](gargli/adapters.py) |
 | Run history and checkpoints | SQLite records the contract, submissions and results. Separate file checkpoints preserve recoverable target snapshots. [History](gargli/history.py) · [Checkpoints](gargli/checkpoints.py) |
 | Bounded feedback loop | Gargli compares individual items with the best retained run and returns evidence for the next edit. Stale or uncertain results, stalled progress and exhausted budgets can stop the loop. [Progress](gargli/progress.py) · [Repair guidance](gargli/guidance.py) |
+
+## Gargli 0.9.0 · Check the requested design
+
+Connect the original request and HTML prototype once. Gargli adds checks for the screens in scope, including when the submitted checklist contains only functional tests. If the brief assigns the login page and navigation to the CMS, the agent can focus repairs on the retained content. A mismatch there blocks a pass. For an accessible replacement of a clickable prototype choice, Gargli checks pointer, Enter and Space activation and the resulting selection. [Scope and setup](docs/design-scope.md) · [Toggle evidence](docs/design-toggle-evidence.md)
 
 ## Gargli 0.8.0 · Build evidence and submission readiness
 
@@ -90,6 +92,7 @@ python3 -m gargli --config examples/login/gargli.json snapshot
 | Guide | What it covers |
 | --- | --- |
 | [MCP guide](docs/mcp.md) | Project setup in Codex and Claude Desktop, the three MCP tools, and the Codex Stop hook. |
+| [Design checks](docs/design-scope.md) | Original brief, CMS exclusions, page comparisons and repair evidence. |
 | [Local QA](docs/qa.md) | API and browser checks, visual comparisons, and reading results. |
 | [Repair policy (Korean)](docs/progress-aware-repair.ko.md) | How Gargli measures progress, detects regressions, and decides when to stop. |
 | [Product plan (Korean)](docs/gargli-product-and-transition-plan.ko.md) | QA scope, development stages, and experiment results. |

@@ -2,7 +2,7 @@
   "manifest_version": "0.4",
   "name": "gargli",
   "display_name": "Gargli",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Check a project's submitted work against a checklist using its existing tests.",
   "author": { "name": "Donggyun Seo" },
   "homepage": "https://github.com/seadonggyun4/Gargli",
@@ -17,7 +17,8 @@
     "entry_point": "scripts/launcher.py",
     "mcp_config": {
       "command": "python3",
-      "args": ["-I", "-B", "${__dirname}/scripts/launcher.py", "--config", "${user_config.config}"]
+      "args": ["-I", "-B", "${__dirname}/scripts/launcher.py", "--config", "${user_config.config}",
+               "--design-environment=${user_config.design_environment}"]
     }
   },
   "user_config": {
@@ -26,6 +27,12 @@
       "title": "Project QA configuration",
       "description": "Choose the project's reviewed gargli.json. A submission runs its configured checker commands as your OS user.",
       "required": true
+    },
+    "design_environment": {
+      "type": "directory",
+      "title": "Trusted Python environment for design checks (optional)",
+      "description": "Select a Python 3.11+ virtual environment you control with playwright==1.56.0 and its Chromium headless shell installed. Its Python runs as your OS user. Leave empty to use the existing python3 environment.",
+      "required": false
     }
   },
   "tools": [

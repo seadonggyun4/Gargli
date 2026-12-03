@@ -4,7 +4,7 @@ A UI project can register ordinary functional checks and let Gargli add the mand
 
 ## Set up a local HTML reference
 
-Install the checker in the Python environment running Gargli and provision its matching browser.
+For an installed Codex plugin or Claude Desktop extension, follow the [browser setup for that client](mcp.md#enable-chromium-design-comparisons). From a Gargli source checkout, install the checker in the Python environment running Gargli and provision its matching browser.
 
 ```sh
 python -m pip install '.[design]'

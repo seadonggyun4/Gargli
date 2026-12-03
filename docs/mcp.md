@@ -12,6 +12,24 @@ The selected config identifies the commands, working directory, scope and time l
 
 Keep the operator config, checker, baseline and QA history outside the agent's editable product scope. Give the agent its ordinary project editing tools. Choose a trusted checker and an execution environment appropriate for any submitted product code it loads. A workspace sandbox in the client does not by itself sandbox a checker launched by a separate MCP server. Set the client call timeout to cover the project's configured checks. For authentication and tool permissions, use the client's own controls.
 
+### Enable Chromium design comparisons
+
+The 0.9.0 Codex plugin locks Playwright alongside the Gargli engine. From the installed plugin directory, provision its matching Chromium headless shell once for the account that runs Codex.
+
+```sh
+uv run --no-config --no-env-file --frozen python -m playwright install --only-shell chromium
+```
+
+For Claude Desktop on macOS, the MCPB bundles Gargli. To run design comparisons, create a Python 3.11+ virtual environment in an operator-owned directory and select that directory in the extension's optional **Trusted Python environment for design checks** setting. Use the same account for provisioning and for Claude Desktop.
+
+```sh
+python3 -m venv "$HOME/.venvs/gargli-design-0.9"
+"$HOME/.venvs/gargli-design-0.9/bin/python3" -m pip install 'playwright==1.56.0'
+"$HOME/.venvs/gargli-design-0.9/bin/python3" -m playwright install --only-shell chromium
+```
+
+The MCP server does not download a browser during tool discovery or QA. After an upgrade, open a fresh Gargli connection and check the server version returned by MCP initialization. To verify design readiness, submit a scoped local UI fixture with a known reference and target. [Configure the original brief and HTML reference](design-scope.md)
+
 ## The three tools
 
 | Tool | Input | Result |
