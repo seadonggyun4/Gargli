@@ -48,20 +48,35 @@ def save(client, path):
             Path(staged.name).unlink(missing_ok=True)
 
 
-class SelectedSession:
-    def __init__(self, client):
-        from gargli.mcp_tools import ToolSession
+def selected_session(client):
+    # Keep the standalone select and clear commands independent of the runtime.
+    from gargli.mcp_tools import ToolSession
 
-        self.client = client
-        self.path = selection(client)
-        self.session = ToolSession(self.path) if self.path is not None else None
+    path = selection(client)
 
-    def call(self, name, arguments):
-        if selection(self.client) != self.path:
+    def check_selection():
+        if selection(client) != path:
             raise ValueError("Gargli project selection changed; reconnect the plugin")
-        if self.session is None:
-            raise ValueError("select a reviewed Gargli configuration with gargli-setup and reconnect")
-        return self.session.call(name, arguments)
+
+    if path is None:
+        class Unselected:
+            def call(self, name, arguments):
+                check_selection()
+                raise ValueError("select a reviewed Gargli configuration with gargli-setup and reconnect")
+
+        return Unselected()
+
+    class BoundSession(ToolSession):
+        # Preserve the native evidence and resume path used by the MCP transport.
+        def call(self, name, arguments):
+            check_selection()
+            return super().call(name, arguments)
+
+        def resumed_result(self, value):
+            check_selection()
+            return super().resumed_result(value)
+
+    return BoundSession(path)
 
 
 def main(argv=None):
@@ -77,7 +92,7 @@ def main(argv=None):
         if args.command == "serve":
             from gargli.mcp import serve
 
-            serve(SelectedSession(args.client), sys.stdin.buffer, sys.stdout.buffer)
+            serve(selected_session(args.client), sys.stdin.buffer, sys.stdout.buffer)
         else:
             if "GARGLI_CONFIG" in os.environ:
                 raise ValueError("unset GARGLI_CONFIG before changing the saved client selection")
