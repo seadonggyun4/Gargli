@@ -10,9 +10,10 @@ def image(*values):
     return png.parse(png._encoded([row], len(values), 1, 6), {"width": len(values), "height": 1})
 
 
-def frame(*values):
-    return SimpleNamespace(pixels=image(*values), box={"x": 2}, controls=["button"], content_origin={"x": 0},
-                           scroll_extent={"width": len(values)}, masked=False, action_effects=[])
+def frame(*values, surface_evidence=None):
+    return SimpleNamespace(position_space="document", pixels=image(*values), box={"x": 2}, controls=["button"], content_origin={"x": 0},
+                           scroll_extent={"width": len(values)}, masked=False, action_effects=[],
+                           surface_evidence=surface_evidence)
 
 
 def mismatch(changed, maximum=0):
@@ -52,6 +53,19 @@ class DesignStabilityTests(unittest.TestCase):
         repeated.action_effects = [{"effect": False}]
         result = design_stability.classify(mismatch(1), ref, target, lambda: ref, lambda: repeated)
         self.assertEqual((result["status"], result["code"]), ("UNVERIFIED", "DESIGN_RENDER_UNSTABLE"))
+
+    def test_same_numbers_from_a_different_position_space_cannot_certify_repeat(self):
+        ref, target, repeated = frame(0, 0), frame(5, 0), frame(5, 0)
+        repeated.position_space = "viewport"
+        result = design_stability.classify(mismatch(1), ref, target, lambda: ref, lambda: repeated)
+        self.assertEqual((result["status"], result["code"]), ("UNVERIFIED", "DESIGN_RENDER_UNSTABLE"))
+
+    def test_unknown_position_does_not_confirm_marginal_pixel_noise(self):
+        ref, target = frame(0, 0), frame(5, 0)
+        result = mismatch(1)
+        result["visual_evidence"]["geometry_within_tolerance"] = None
+        final = design_stability.classify(result, ref, target, lambda: frame(5, 0), lambda: target)
+        self.assertEqual((final["status"], final["code"]), ("UNVERIFIED", "DESIGN_RENDER_UNSTABLE"))
 
     def test_noise_elsewhere_does_not_hide_reproduced_product_change(self):
         ref, actual = frame(0, 0, 0), frame(0, 7, 0)

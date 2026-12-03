@@ -23,6 +23,7 @@ from .browser import _open_input
 
 # Raw pairs are sidecars rather than stdout so batching realistic page captures
 # does not consume the ordinary cases-json report limit. Parse one pair at a time.
+PACKET_VERSION = 2
 PACKET_LIMIT = 24 * 1024**2
 BATCH_LIMIT = 256 * 1024**2
 # Bound scoring work even for fully compressible, maximum-area screen captures.
@@ -77,10 +78,14 @@ def _packet_name(case_id):
 def _encode(frame):
     if not isinstance(frame.png_bytes, bytes) or not 0 < len(frame.png_bytes) <= design_browser.MAX_ASSET:
         raise ValueError("Expected the scored Chromium PNG bytes.")
-    return {"png": base64.b64encode(frame.png_bytes).decode("ascii"), "box": frame.box,
-            "origin": frame.content_origin, "extent": frame.scroll_extent, "masked": frame.masked,
+    data = {"png": base64.b64encode(frame.png_bytes).decode("ascii"), "box": frame.box,
+            "origin": frame.content_origin, "position_space": frame.position_space,
+            "extent": frame.scroll_extent, "masked": frame.masked,
             "content": frame.content_observed, "controls": frame.controls, "boxes": frame.control_boxes,
             "effects": frame.action_effects, "styles": frame.styles, "tables": frame.tables}
+    if frame.surface_evidence is not None:
+        data["surface_evidence"] = frame.surface_evidence
+    return data
 
 
 def record(request, case_id, reference_obs, target_obs, *, service_identity, target_url_sha256,
@@ -88,7 +93,7 @@ def record(request, case_id, reference_obs, target_obs, *, service_identity, tar
     """Emit the exact native response observation for one case in a fresh checker invocation."""
     case = next(case for case in request["cases"] if case["id"] == case_id)
     context = {"nonce": request["nonce"], "case_sha256": inputs.digest(case)}
-    packet = {**context, "version": 1, "case_id": case_id, "baseline_sha256": request["baseline_sha256"],
+    packet = {**context, "version": PACKET_VERSION, "case_id": case_id, "baseline_sha256": request["baseline_sha256"],
               "service_identity": service_identity, "target_url_sha256": target_url_sha256,
               "document_url_sha256": document_url_sha256, "viewport": viewport, "response_evidence": response_evidence,
               "reference": _encode(reference_obs), "current": _encode(target_obs),
@@ -111,7 +116,7 @@ def record(request, case_id, reference_obs, target_obs, *, service_identity, tar
 
 
 def _number(value):
-    return type(value) in (float, int) and math.isfinite(value) and abs(value) <= 1_000_000
+    return type(value) in (float, int) and -1_000_000 <= value <= 1_000_000
 
 
 def _coordinates(value, keys):
@@ -159,17 +164,71 @@ def _controls(rows, boxes):
         control["states"] = {k: states[k] for k in (*design_controls._STATES, "exposed")}
 
 
-def _observation(data, case, side, batch):
-    inputs.fields(data, ("png", "box", "origin", "extent", "masked", "content", "controls", "boxes", "effects",
-                         "styles", "tables"))
+def _surface_observation(evidence, case, side, space, box, png_size):
+    """Check the measured viewport rectangles against the frozen scope and full raster."""
+    inputs.fields(evidence, ("root", "region", "scroll", "clip", "preserve_regions", "whole_surface", "shell_presence"))
+    axes = ("x", "y", "width", "height")
+    root, region = (_coordinates(evidence[key], axes) for key in ("root", "region"))
+    scroll = _coordinates(evidence["scroll"], ("x", "y"))
+    clip = _coordinates(evidence["clip"], axes)
+    if min(root["width"], root["height"], region["width"], region["height"]) <= 0:
+        raise ValueError("Expected visible content and retained region rectangles.")
+    surface = case["content_surface"]
+    presence = evidence["shell_presence"]
+    inputs.fields(presence, surface["preserve_regions"])
+    absent = surface.get("absent_regions", {}).get(side, ())
+    for region_id, count in presence.items():
+        if type(count) is not int or not 0 <= count <= 64 or (count == 0) != (region_id in absent):
+            raise ValueError("The observed host region presence differs from the registered side.")
+    if (evidence["preserve_regions"] != surface["preserve_regions"]
+            or type(evidence["whole_surface"]) is not bool):
+        raise ValueError("The observed surface does not match the registered shell exclusions.")
+    whole = case[side + "_selector"].strip().lower() in ("body", "html", ":root")
+    if whole != evidence["whole_surface"] or whole and root != region:
+        raise ValueError("Incomplete registered content surface.")
+    if any(box[dim] != region[dim] for dim in ("width", "height")):
+        raise ValueError("Retained region size differs from its measurement.")
+    for axis, size in (("x", "width"), ("y", "height")):
+        if space == "viewport" and (region[axis] < 0 or region[axis] + region[size] > case["viewport"][size]):
+            raise ValueError("The complete fixed region is not visible in the registered viewport.")
+        local = region[axis] - root[axis] if space == "content" else region[axis]
+        if box[axis] != local:
+            raise ValueError("Retained region position differs from its measured frame.")
+        start = region[axis] + scroll[axis]
+        if clip[axis] != math.floor(start) or clip[size] != math.ceil(start + region[size]) - clip[axis]:
+            raise ValueError("Invalid CSS pixel crop for the observed surface.")
+    if (any(type(n) is not int for n in clip.values()) or min(clip["x"], clip["y"]) < 0
+            or (clip["width"], clip["height"]) != png_size):
+        raise ValueError("Captured PNG must cover the entire measured region.")
+
+
+def _observation(data, case, side, batch, version):
+    fields = ["png", "box", "origin", "extent", "masked", "content", "controls", "boxes", "effects", "styles", "tables"]
+    surface = "content_surface" in case
+    if version == PACKET_VERSION:
+        fields.append("position_space")
+    if surface:
+        fields.append("surface_evidence")
+    inputs.fields(data, fields)
     box = _coordinates(data["box"], ("x", "y", "width", "height"))
-    origin = _coordinates(data["origin"], ("x", "y"))
+    if version == 1:
+        # Legacy producers did not measure the CSS positioning frame. Its
+        # projected receipt may expose pixel mismatches but cannot verify position.
+        _coordinates(data["origin"], ("x", "y"))
+        space, origin = "unknown", None
+    else:
+        space = data["position_space"]
+        allowed = ("content", "viewport") if surface else ("viewport", "document", "unknown")
+        if space not in allowed or (space != "document" and data["origin"] is not None):
+            raise ValueError("Invalid position coordinate space or content origin.")
+        origin = None if data["origin"] is None else _coordinates(data["origin"], ("x", "y"))
     extent = _coordinates(data["extent"], ("scrollWidth", "scrollHeight"))
     if min(box["width"], box["height"]) <= 0 or any(type(x) is not int or x < 0 for x in extent.values()):
         raise ValueError("Invalid raster extent.")
     if type(data["masked"]) is not bool or type(data["content"]) is not bool:
         raise ValueError("Missing region observations.")
-    if data["masked"] and not any(r.get(side + "_selector") for r in case.get("excluded_regions", [])):
+    if data["masked"] and not any(r.get(side + "_selector") and not r.get("preserve_layout")
+                                  for r in case.get("excluded_regions", [])):
         raise ValueError("Undeclared excluded region.")
     if not isinstance(data["png"], str) or len(data["png"]) > 4 * ((design_browser.MAX_ASSET + 2) // 3):
         raise ValueError("Invalid capture size.")
@@ -179,6 +238,8 @@ def _observation(data, case, side, batch):
     w, h = struct.unpack_from(">II", raw, 16)
     if min(w, h) < 1 or max(w, h) > 8192 or w * h > design_browser.MAX_PIXELS:
         raise ValueError("Invalid image dimensions.")
+    if surface:
+        _surface_observation(data["surface_evidence"], case, side, space, box, (w, h))
     if w * h > batch.remaining_pixels:
         raise ValueError("External design pixel processing budget exceeded.")
     batch.remaining_pixels -= w * h
@@ -210,7 +271,8 @@ def _observation(data, case, side, batch):
     if tables is not None and not design_axes._valid_tables(tables):
         raise ValueError("Invalid bounded table measurements.")
     return design_browser._Observation(box, pixels, data["controls"], origin, extent, data["masked"], styles,
-                                       data["content"], data["boxes"], tables=tables, action_effects=effects)
+                                       data["content"], data["boxes"], tables=tables, action_effects=effects,
+                                       position_space=space, surface_evidence=data.get("surface_evidence"))
 
 
 _RESOURCE_TYPES = frozenset(("document", "stylesheet", "image", "media", "font", "script", "texttrack",
@@ -262,15 +324,17 @@ class Batch:
         inputs.fields(packet, ("nonce", "case_sha256", "version", "case_id", "baseline_sha256", "service_identity",
                                "target_url_sha256", "document_url_sha256", "viewport", "response_evidence",
                                "reference", "current", "promotions", "promotion_issues"))
-        if (type(packet["version"]) is not int or packet["version"] != 1 or packet["nonce"] != self.request["nonce"]
+        version = packet["version"]
+        if (type(version) is not int or version not in (1, PACKET_VERSION)
+                or (version == 1 and "content_surface" in case) or packet["nonce"] != self.request["nonce"]
                 or packet["case_sha256"] != case_hash or packet["case_id"] != case["id"]
                 or packet["baseline_sha256"] != self.request["baseline_sha256"]
                 or inputs.digest(packet["viewport"]) != inputs.digest(case["viewport"])
                 or packet["service_identity"] != row["service_identity"] or not _digest(packet["target_url_sha256"])):
             raise ValueError("Incorrect design observation binding.")
         witnesses = _response_evidence(packet["response_evidence"], row["service_identity"], packet["document_url_sha256"])
-        reference = _observation(packet["reference"], case, "reference", self)
-        current = _observation(packet["current"], case, "target", self)
+        reference = _observation(packet["reference"], case, "reference", self, version)
+        current = _observation(packet["current"], case, "target", self, version)
         promotions, issues = packet["promotions"], packet["promotion_issues"]
         if (not isinstance(promotions, list) or len(promotions) > design_browser.MAX_CONTROLS or
                 any(not isinstance(pair, list) or len(pair) != 2 or

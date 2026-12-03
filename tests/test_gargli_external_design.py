@@ -68,6 +68,35 @@ class DesignProject:
 
 
 class ExternalDesignRegistration(DesignProject, unittest.TestCase):
+    def test_content_surface_is_frozen_under_the_same_case_in_both_environments(self):
+        (self.root / "request.txt").write_text("Exclude the top bar.")
+        self.manifest["regions"].append({"id":"topbar", "label":"Top bar", "aliases":[],
+                                         "reference_selector":"header.top", "target_selector":"header.host"})
+        self.manifest["cases"].append(dict(SCOPE, id="top", region="topbar",
+                                           reference_selector="header.top", target_selector="header.host"))
+        surface = {"reference_selector":"main", "target_selector":"#root .content",
+                   "preserve_regions":["topbar"], "absent_regions":{"reference":["topbar"]}}
+        self.manifest["cases"][0]["content_surface"] = surface
+        self.write_manifest()
+        for remote in (False, True):
+            with self.subTest(remote=remote):
+                self.config["task"] = "scoped-dev" if remote else "scoped-local"
+                if remote:
+                    self.design["external_checker"] = "live"
+                else:
+                    self.design.pop("external_checker")
+                result = self.register()
+                service = self.session._service(readonly=True)
+                digest, frozen = service.history.contract(service.task)
+                self.assertEqual(digest, result["contract"])
+                self.assertEqual(result["design_scope"]["required_items"], ["design:one"])
+                self.assertEqual([c["id"] for c in frozen["design_cases"]], ["one"])
+                self.assertEqual(frozen["design_cases"][0]["content_surface"], surface)
+                self.assertEqual(frozen["design_cases"][0]["excluded_regions"], [
+                    {"reference_selector":"header.top", "target_selector":"header.host", "preserve_layout":True,
+                     "region_id":"topbar"}])
+                self.assertEqual(frozen["checklist"]["items"][0]["checker"], "live" if remote else "gargli-design")
+
     def test_same_item_id_once_in_both_environments(self):
         self.design.pop("external_checker")
         self.config["task"] = "ui-local"
@@ -316,6 +345,62 @@ class ExternalDesignBrowser(DesignProject, unittest.TestCase):
                 else:
                     self.assertGreater(visual["changed_pixels"], 0)
                 self.assertEqual(row["service_attribution"]["identity"], self.identity)
+
+    def test_preserved_host_and_full_content_raster_use_the_registered_live_case(self):
+        (self.root / "request.txt").write_text("Exclude the top bar.")
+        self.manifest["regions"].append({"id":"topbar", "label":"Top bar", "aliases":[],
+                                         "reference_selector":"header", "target_selector":"header"})
+        self.manifest["cases"].append(dict(SCOPE, id="top", region="topbar",
+                                           reference_selector="header", target_selector="header"))
+        case = self.manifest["cases"][0]
+        case["content_surface"] = {"reference_selector":"main", "target_selector":"#business",
+                                   "preserve_regions":["topbar"]}
+        case["geometry_tolerance_px"] = 0
+        self.write_manifest()
+
+        def page(tag, shell_width, marker_right):
+            # Both retained panes are 200px. Only the target overflows the
+            # 240px viewport. A defect on that right edge must still be scored.
+            return (f'<!doctype html><style>body{{margin:0;display:flex}}'
+                    f'header{{flex:none;width:{shell_width}px;height:90px;background:gray}}'
+                    '#business{position:relative;flex:none;width:200px;height:90px;background:white}'
+                    f'i{{position:absolute;right:{marker_right}px;top:0;width:5px;height:12px;background:red}}'
+                    f'</style><header>Host</header><{tag} id="business"><button>Review</button><i></i></{tag}>')
+
+        (self.root / case["reference"]).write_text(page("main", 18, 0))
+        for edge_offset, verdict in ((0, "PASS"), (1, "FAIL")):
+            with self.subTest(edge_offset=edge_offset):
+                run = self.observe(html=page("section", 60, edge_offset))
+                row, = run["result"]["items"]
+                self.assertEqual(row["id"], "design:one")
+                self.assertEqual(row["status"], verdict, row)
+                visual = row["visual_evidence"]
+                self.assertEqual(visual["position_space"], {"reference":"content", "current":"content"})
+                self.assertEqual(visual["viewport"]["width"], 200)
+                self.assertEqual(visual["changed_pixels"] > 0, edge_offset != 0)
+                self.assertEqual(row["service_attribution"]["identity"], self.identity)
+
+    def test_deployed_fixed_overlay_uses_the_same_position_space_as_local_capture(self):
+        from test_gargli_design_geometry import dialog_page
+
+        case = self.manifest["cases"][0]
+        case.update(reference_selector=".panel", target_selector=".panel",
+                    actions=[dict(kind="click", reference_selector=".trigger", target_selector=".trigger")])
+        self.manifest["regions"][0]["surface_root"] = {"reference_selector": ".panel", "target_selector": ".panel"}
+        (self.root / case["reference"]).write_text(dialog_page())
+        self.write_manifest()
+        for options, verdict, space in (({}, "PASS", "viewport"), ({"top": 75}, "FAIL", "viewport"),
+                                        ({"position": "absolute"}, "UNVERIFIED", "document")):
+            with self.subTest(options=options):
+                run = self.observe(html=dialog_page(1158, **options))
+                row, = [r for r in run["result"]["items"] if r["id"] == "design:one"]
+                self.assertEqual(row["status"], verdict, row)
+                self.assertEqual(row["visual_evidence"]["position_space"],
+                                 {"reference": "viewport", "current": space})
+                self.assertEqual(row["service_attribution"]["identity"], self.identity)
+                receipt = run["result"]["receipts"]["live"]["service_binding"]
+                self.assertEqual(receipt["before"], {"reason": "VERIFIED", "identity": self.identity})
+                self.assertEqual(receipt["before"], receipt["after"])
 
     def test_frozen_pixel_limit_is_inclusive_in_deployed_design_grade(self):
         self.manifest["cases"][0]["max_changed_fraction"] = 0.01

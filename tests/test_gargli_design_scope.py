@@ -243,3 +243,86 @@ class DesignScopeTests(unittest.TestCase):
         self.manifest["bindings"] = [binding, copy.deepcopy(binding)]
         with self.assertRaisesRegex(ValueError, "duplicate design checker binding"):
             self.compile()
+
+    def test_content_surface_keeps_whole_pages_and_scopes_each_mask(self):
+        self.manifest["regions"][3].update(reference_selector="aside", target_selector="#host > aside")
+        prompt = "Exclude the login page, top bar and left menu."
+        frame = {"reference_selector": ".layout > main", "target_selector": "#app .content",
+                 "preserve_regions": ["left-menu"]}
+        page = dict(self.manifest["cases"][0], reference_selector="body", target_selector="body")
+        pages = [dict(page, id=f"desk-{i}", target=f"site/{i}.html") for i in range(12)]
+        self.manifest["cases"] = pages + self.manifest["cases"][1:]
+        # The omitted shell mappings share a route with their retained page.
+        for case in self.manifest["cases"][12:]:
+            case["target"] = pages[0]["target"]
+        legacy = self.compile(prompt)
+        for i, case in enumerate(pages):
+            case["content_surface"] = dict(frame, reference_selector="body" if i == 11 else ".layout > main")
+        scoped = self.compile(prompt)
+        self.assertEqual(len(scoped["cases"]), 12)
+        self.assertEqual(scoped["items"], legacy["items"])
+        self.assertNotEqual(scoped["manifest_sha256"], legacy["manifest_sha256"])
+        for old, new, declared in zip(legacy["cases"], scoped["cases"], pages):
+            self.assertNotIn("content_surface", old)
+            self.assertEqual(new["content_surface"], declared["content_surface"])
+            self.assertEqual(new["excluded_regions"][0], old["excluded_regions"][0])
+            self.assertEqual(new["excluded_regions"][1], dict(old["excluded_regions"][1], preserve_layout=True,
+                                                              region_id="left-menu"))
+            self.assertNotIn("preserve_layout", old["excluded_regions"][1])
+        for case in pages:
+            del case["content_surface"]
+        self.assertEqual(self.compile(prompt), legacy)
+
+    def test_component_surface_keeps_the_independent_generated_page(self):
+        component = self.manifest["cases"][0]
+        component.update(reference_selector="button", target_selector="button",
+                         content_surface={"reference_selector": ".layout > main", "target_selector": "#app .content",
+                                          "preserve_regions": ["topbar"]})
+        scope = self.compile("Exclude the login page and top bar.")
+        self.assertIn("content_surface", scope["cases"][0])
+        initial = next(case for case in scope["cases"] if case["id"].startswith("surface-"))
+        self.assertEqual([initial["reference_selector"], initial["target_selector"]], ["body", "body"])
+        self.assertNotIn("content_surface", initial)
+
+    def test_content_surface_rejects_unapproved_ids_ambiguous_roots_and_wide_masks(self):
+        good = {"reference_selector": ".layout > main", "target_selector": '#app [role="main"]',
+                "preserve_regions": ["topbar"]}
+        invalid = [
+            None, [], {}, dict(good, option=True), dict(good, preserve_regions=[]),
+            dict(good, preserve_regions="topbar"), dict(good, preserve_regions=["topbar", "topbar"]),
+            dict(good, preserve_regions=["unknown"]), dict(good, preserve_regions=["body"]),
+            dict(good, preserve_regions=["login"]), dict(good, preserve_regions=[0]),
+            dict(good, preserve_regions=[f"r{i}" for i in range(65)]),
+            *[dict(good, reference_selector=s) for s in
+              ("", "*", "body > *", "html", "main, #single", "css=main >> nth=0", ":has(main)", "a" * 241)],
+        ]
+        for value in invalid:
+            with self.subTest(surface=value), self.assertRaises(ValueError):
+                self.manifest["cases"][0]["content_surface"] = value
+                self.compile()
+        self.manifest["cases"][0]["content_surface"] = good
+        self.assertIn("content_surface", self.compile()["cases"][0])
+        for selector in ("body > *", "html > body", "header:nonsense()"):
+            with self.subTest(mask=selector), self.assertRaisesRegex(ValueError, "content_surface"):
+                self.manifest["regions"][2]["target_selector"] = selector
+                self.compile()
+
+    def test_content_surface_absence_is_side_specific_and_preserved_in_the_contract(self):
+        self.manifest["regions"][3].update(reference_selector="aside", target_selector="#host > aside")
+        prompt = "Exclude top bar, left menu and login page."
+        surface = {"reference_selector":"body", "target_selector":"main",
+                   "preserve_regions":["topbar", "left-menu"]}
+        self.manifest["cases"][0]["content_surface"] = surface
+        for absent in ({"reference":["topbar", "left-menu"]}, {"target":["topbar"]},
+                       {"reference":["topbar"], "target":["left-menu"]}):
+            with self.subTest(absent=absent):
+                surface["absent_regions"] = absent
+                case = self.compile(prompt)["cases"][0]
+                self.assertEqual(case["content_surface"]["absent_regions"], absent)
+                self.assertEqual([r["region_id"] for r in case["excluded_regions"]], ["topbar", "left-menu"])
+        for absent in ({}, [], None, {"ref":["topbar"]}, {"reference":[]}, {"target":"topbar"},
+                       {"reference":["topbar","topbar"]}, {"target":["body"]}, {"target":["unknown"]},
+                       {"reference":["topbar"], "target":["left-menu","topbar"]}):
+            with self.subTest(absent=absent), self.assertRaises(ValueError):
+                surface["absent_regions"] = absent
+                self.compile(prompt)

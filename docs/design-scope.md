@@ -56,6 +56,55 @@ Map every HTML route in the selected prototype and include each required role, v
 
 Use separate trusted commands when only some regions of a functional suite are in scope. A local `cases-json` checker can instead declare `"case_selection":"requested-v1"`, read the JSON string array in `GARGLI_CASE_IDS`, execute only those cases, and report exactly their IDs. A checker that runs its entire suite and filters its output cannot satisfy this execution contract.
 
+### Register a content surface inside a host page
+
+A host header or sidebar can set the application's available width. To compare business content in that layout, register the existing content container on each side and identify the host elements that must stay in place. For example, if the user's original brief says “Exclude the site header and side navigation”, the following complete `design.json` records one desktop page.
+
+```json
+{
+  "regions": [
+    {"id": "content", "label": "Application content", "aliases": []},
+    {"id": "site-header", "label": "Site header", "aliases": [],
+     "reference_selector": "body > header", "target_selector": "#host > header"},
+    {"id": "side-navigation", "label": "Side navigation", "aliases": [],
+     "reference_selector": ".layout > aside", "target_selector": "#host > aside"}
+  ],
+  "cases": [
+    {"id": "application-desktop", "region": "content",
+     "reference": "template/index.html", "target": "dist/index.html",
+     "reference_selector": "body", "target_selector": "body",
+     "viewport": {"width": 1280, "height": 800},
+     "content_surface": {
+       "reference_selector": ".layout > main", "target_selector": "#host > main",
+       "preserve_regions": ["site-header", "side-navigation"]
+     }},
+    {"id": "header-desktop", "region": "site-header",
+     "reference": "template/index.html", "target": "dist/index.html",
+     "reference_selector": "body > header", "target_selector": "#host > header",
+     "viewport": {"width": 1280, "height": 800}},
+    {"id": "navigation-desktop", "region": "side-navigation",
+     "reference": "template/index.html", "target": "dist/index.html",
+     "reference_selector": ".layout > aside", "target_selector": "#host > aside",
+     "viewport": {"width": 1280, "height": 800}}
+  ]
+}
+```
+
+Include `design.json` and the original brief in the baseline and select `"design": {"request": "brief.txt", "manifest": "design.json"}` in the operator configuration. Use the selectors and exclusions supported by the original pages and user instructions. Both surface selectors must each locate one visible root. They accept element names, IDs, classes, attribute presence or equality, child combinators and descendant combinators. `preserve_regions` accepts 1–64 distinct, explicitly excluded region IDs with reviewed selectors on both sides. Other exclusions keep their existing removal behavior.
+
+Register the initial page with `body` on both case selectors for each required route and viewport. This captures the whole declared content root, including content beyond the visible viewport, subject to capture bounds. Dialog or component cases can reuse that surface with their own case selectors and actions. Review all in-scope siblings before choosing the root. Unexpected visible content outside the root, a missing host, an ambiguous root or a host that paints into the measured pixels can make the observation unverified. Inspect these findings before revising the registered scope.
+
+A standalone print reference can use `body` as its content root to include the toolbar, page controls and document. If the reference contains neither host element and the hosted target contains both, its case can use the following `content_surface` value. Confirm each absence against the original DOM in the registered state. A declared absence requires zero selector matches, including hidden elements. Each region can be absent on only one side. By default, each preserved region must have visible matches on both sides.
+
+```json
+{
+  "reference_selector": "body",
+  "target_selector": "#host > main",
+  "preserve_regions": ["site-header", "side-navigation"],
+  "absent_regions": {"reference": ["site-header", "side-navigation"]}
+}
+```
+
 ## Check the same design on a deployment
 
 Select one dedicated checker in the **operator's deployment configuration**. Keep the original brief, manifest, case IDs, viewports, CMS exclusions and tolerances. A local contract can continue to render the local build. Its deployment counterpart assigns each generated `design:<id>` to the selected checker exactly once. Functional checks may use their existing checkers.
@@ -112,6 +161,14 @@ Registration reports the required design IDs, explicitly excluded regions and su
 
 When several failing design checks show the same measured CSS difference, `repair_guidance.shared_style_differences` groups those observations. Use the referenced design cases to locate a shared component or stylesheet and check the affected pages after editing. Each case still has its own visual verdict. A rendering measured while the submitted files are changing requires a fresh, stable observation. [Submitting and recovering a stable snapshot](mcp.md#agent-instructions)
 
+
+### Read a retained region’s position
+
+The Chromium checker records the position before the screenshot can scroll the page. For a region anchored to the viewport, including a descendant of a fixed overlay, the position uses viewport CSS pixels. A fixed element inside a transformed containing block follows that block. Ordinary document coordinates include page scroll. When a reviewed shell exclusion applies, a retained document region inside `main` is measured from its content origin. See `visual_evidence.position_space` for the reference and current frames. [CSSOM View on fixed containing blocks and offset parents](https://drafts.csswg.org/cssom-view/#dom-htmlelement-offsetparent)
+
+When the two position frames differ or Chromium cannot identify the frame, Gargli omits positional deltas. An otherwise matching observation becomes `UNVERIFIED / DESIGN_POSITION_UNVERIFIED`. Independently measured pixel, size, scroll extent and control failures still appear in the result. A fixed box entirely outside the viewport cannot supply a region pixel score. Gargli reports which side is offscreen and retains independently measured geometry and control discrepancies. The same rules apply to a deployed design captured with `capture_case`.
+
+Use the same reviewed Core revision for the checker and scorer. The current helper writes a version 2 external capture packet with the observed position frame on each side. A content-surface case requires version 2 and its per-side surface evidence. Earlier version 1 packets remain readable for cases without a declared content surface. Their position frame is unknown, so they cannot verify position. For an existing project, review the changed checker identity through the contract revision procedure above. Previously stored runs remain available with their original results.
 
 ### Locate a regression during repair
 

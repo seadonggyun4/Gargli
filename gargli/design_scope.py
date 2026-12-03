@@ -20,6 +20,12 @@ _RESERVED = "gargli-design"
 _MAX_PROMPT_BYTES = 32 * 1024
 _MAX_MANIFEST_BYTES = 256 * 1024
 _ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}\Z")
+_CSS_NAME = r"(?:--[\w-]+|-?[^\W\d][\w-]*)"
+_CSS_ATTRIBUTE = rf"""\[\s*{_CSS_NAME}\s*(?:=\s*(?:{_CSS_NAME}|"[^"\\\r\n]*"|'[^'\\\r\n]*')\s*)?\]"""
+_CSS_QUALIFIER = rf"(?:[.#]{_CSS_NAME}|{_CSS_ATTRIBUTE})"
+_CSS_COMPOUND = rf"(?:{_CSS_NAME}(?:{_CSS_QUALIFIER})*|(?:{_CSS_QUALIFIER})+)"
+_SURFACE_PATH = re.compile(rf"{_CSS_COMPOUND}(?:(?:\s*>\s*|\s+){_CSS_COMPOUND})*")
+_DOCUMENT_PATH = re.compile(r"(?:html(?:\s*>\s*|\s+))?body|html", re.I)
 _PARTICLE = re.compile(r"(?:은|는|을|를|이|가)\Z")
 _LIST_SEPARATOR = re.compile(r"\s*(?:,\s*(?:and\s+)?|[·、&]|\band\b|\s(?:및|그리고)\s|(?<=[가-힣])(?:과|와)\s+)\s*")
 _CONTEXT = re.compile(
@@ -184,6 +190,38 @@ def _label(value):
     return value
 
 
+def _content_surface(surface, regions, omitted):
+    """Validate the geometry roots and resolve only explicitly excluded landmarks."""
+    inputs.fields(surface, ("reference_selector", "target_selector", "preserve_regions"), ("absent_regions",))
+    for side in ("reference_selector", "target_selector"):
+        selector = _label(surface[side]).strip()
+        if not _SURFACE_PATH.fullmatch(selector) or selector.casefold() == "html":
+            raise ValueError("content_surface needs one bounded CSS element path per side")
+    ids = inputs.strings(surface["preserve_regions"])
+    if len(ids) > 64:
+        raise ValueError("content_surface can preserve at most 64 excluded regions")
+    for key in ids:
+        if _identifier(key) not in omitted:
+            raise ValueError("content_surface requires an explicitly excluded region: " + key)
+        for side in ("reference_selector", "target_selector"):
+            paths = [s.strip() for s in regions[key].get(side, "").split(",")]
+            if any(not _SURFACE_PATH.fullmatch(s) or _DOCUMENT_PATH.fullmatch(s) for s in paths):
+                raise ValueError("content_surface requires bounded CSS selectors on both sides of " + key)
+    preserved = set(ids)
+    if "absent_regions" in surface:
+        absence = surface["absent_regions"]
+        inputs.fields(absence, (), ("reference", "target"))
+        if not absence:
+            raise ValueError("absent_regions needs a reference or target list")
+        already_absent = set()
+        for keys in absence.values():
+            missing = set(inputs.strings(keys))
+            if not missing <= preserved or missing & already_absent:
+                raise ValueError("an absent region must be preserved and absent on only one side")
+            already_absent.update(missing)
+    return preserved
+
+
 def _regions(raw, *, discovered):
     if not isinstance(raw, list) or not 1 <= len(raw) <= 64:
         raise ValueError("expected 1–64 design regions")
@@ -270,7 +308,7 @@ def compile_scope(root, config):
         from .design_surfaces import ensure_surfaces
         raw = ensure_surfaces(root, raw, regions, baseline, excluded_ids=omitted)
     excluded = []
-    masks = []
+    region_masks = []
     for key, instruction in omitted.items():
         region = regions[key]
         excluded.append({"id": key, "label": region["label"], "instruction": instruction,
@@ -278,14 +316,15 @@ def compile_scope(root, config):
         if "presence" in region:
             excluded[-1]["presence"] = region["presence"]
         if "reference_selector" in region:
-            masks.append({part: region[part] for part in ("reference_selector", "target_selector")})
+            region_masks.append((key, {part: region[part] for part in ("reference_selector", "target_selector")}))
         elif region.get("present") is False:
             # A shell can be absent from the prototype and already contributed by
             # the host in the submitted page. Mask only its named product landmark.
             from .design_inventory import SHELL
             for shell_id, (label, aliases, selector) in SHELL.items():
                 if {_key(s) for s in names[key]} & {_key(s) for s in [shell_id, label, *aliases]}:
-                    masks.append({"target_selector": selector})
+                    region_masks.append((key, {"target_selector": selector}))
+    masks = [mask for _, mask in region_masks]
     # Preserve all names of explicitly excluded regions for the post-run
     # evidence check, including an explicitly named shell absent from the design.
     excluded_aliases = {key: names[key] for key in omitted}
@@ -297,9 +336,12 @@ def compile_scope(root, config):
     cases, items, excluded_cases = [], [], []
     seen, covered, references = set(), set(), set()
     target_regions = {}
+    case_options = ("actions", "max_changed_fraction", "geometry_tolerance_px", "screen", "state", "toggle_count")
+    if not discover:
+        case_options += ("content_surface",)
     for case in raw:
         inputs.fields(case, ("id", "region", "reference", "target", "reference_selector", "target_selector", "viewport"),
-                      ("actions", "max_changed_fraction", "geometry_tolerance_px", "screen", "state", "toggle_count"))
+                      case_options)
         key, owner = _identifier(case["id"]), _identifier(case["region"])
         if key in seen or owner not in regions or not regions[owner].get("present", True):
             raise ValueError("duplicate design case or invalid owning region: " + key)
@@ -326,11 +368,15 @@ def compile_scope(root, config):
         if any(type(n) is not int or not 1 <= n <= inputs.MAX_VIEWPORT for n in viewport.values()):
             raise ValueError("invalid design viewport")
         validate_options(case)
+        preserve = _content_surface(case["content_surface"], regions, omitted) if "content_surface" in case else ()
         if owner in omitted:
             excluded_cases.append(key)
             continue
         label = regions[owner]["label"]
         scoped_masks = masks
+        if preserve:
+            scoped_masks = [dict(mask, preserve_layout=True, region_id=key) if key in preserve else mask
+                            for key, mask in region_masks]
         if discover and "login-page" in omitted:
             scoped_masks = masks + [{"reference_selector": selector, "target_selector": selector}
                                     for selector in linked_pages.get(reference, ())]

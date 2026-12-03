@@ -9,7 +9,9 @@ MAX_EXTRA_FRACTION = 0.0001
 
 def _same_frame(first, repeat):
     return ((first.pixels.width, first.pixels.height) == (repeat.pixels.width, repeat.pixels.height)
-            and first.box == repeat.box and first.controls == repeat.controls
+            and first.position_space == repeat.position_space and first.box == repeat.box
+            and first.surface_evidence == repeat.surface_evidence
+            and first.controls == repeat.controls
             and first.scroll_extent == repeat.scroll_extent and first.content_origin == repeat.content_origin
             and first.masked == repeat.masked and first.action_effects == repeat.action_effects)
 
@@ -42,7 +44,9 @@ def classify(result, reference, target, repeat_reference, repeat_target):
     if result["code"] != "DESIGN_MISMATCH":
         return result
     evidence = result["visual_evidence"]
-    if (evidence.get("geometry_within_tolerance") is not True or evidence.get("controls_match") is not True
+    # An unverified x/y frame (`None`) cannot turn marginal pixel noise
+    # into a confirmed defect. Repeat the independent pixel measurement.
+    if (evidence["geometry_within_tolerance"] is False or evidence.get("controls_match") is not True
             or evidence["unmatched_extent_pixels"] != 0):
         return result
     area = reference.pixels.width * reference.pixels.height

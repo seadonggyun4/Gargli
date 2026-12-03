@@ -10,7 +10,7 @@ import re
 import struct
 from urllib.parse import quote, unquote, urlsplit
 
-from . import design_axes, design_controls, design_stability, design_styles, design_toggles, png
+from . import design_axes, design_content, design_controls, design_stability, design_styles, design_toggles, png
 from .browser import _open_input
 
 ORIGIN = "https://gargli.invalid"
@@ -164,7 +164,9 @@ class _Observation:
     box: dict
     pixels: object
     controls: list
-    content_origin: dict
+    content_origin: dict | None
+    position_space: str = field(kw_only=True)
+    surface_evidence: dict | None = field(default=None, kw_only=True)
     scroll_extent: dict
     masked: bool
     styles: dict
@@ -241,6 +243,11 @@ def _measure_page(page, assets, case, side, exclusions, pairs, *, expected_conte
     effects = []
     masked = False
     excluded = [region[key] for region in exclusions if region.get(key)]
+    surface = case.get("content_surface")
+    removed = [r[key] for r in exclusions if r.get(key) and not r.get("preserve_layout")]
+    preserved = [r for r in exclusions if r.get(key) and r.get("preserve_layout")]
+    if preserved and not surface:
+        raise DesignObservationError("Retaining a host requires a reviewed business surface.")
     if excluded:
         # Validate each selector before combining it and applying it across
         # navigations. CSS insertion follows document creation for each action.
@@ -248,7 +255,7 @@ def _measure_page(page, assets, case, side, exclusions, pairs, *, expected_conte
             _scope_locator(page, selector).count()
     actions = case.get("actions", [])
     for action in [*actions, None]:
-        if excluded:
+        if removed:
             applied = page.evaluate("""selectors => {
               let count = 0;
               for (const selector of selectors)
@@ -257,12 +264,17 @@ def _measure_page(page, assets, case, side, exclusions, pairs, *, expected_conte
                   count++;
                 }
               return count;
-            }""", excluded)
+            }""", removed)
             masked = masked or bool(applied)
         if action is None:
             break
         selector = action[key]
         control = _visible(page, selector, side, excluded, assets, "interaction", origin_url)
+        if surface and not control.evaluate("""(e, selector) => {
+          const roots = document.querySelectorAll(selector);
+          return roots.length === 1 && (roots[0].contains(e) || e.closest('dialog[open], [role="dialog"], [role="alertdialog"]'));
+        }""", surface[key]):
+            raise DesignObservationError("The reviewed action is outside the business surface.")
         previous_url = page.url
         if action["kind"] == "fill":
             control.fill(action["value"])
@@ -270,13 +282,55 @@ def _measure_page(page, assets, case, side, exclusions, pairs, *, expected_conte
             getattr(control, action["kind"])()
         effects.append(design_controls.action_effect(page, selector, action["kind"],
                                                     previous_url, pairs))
-    region = _visible(page, case[key], side, excluded, assets, "region", origin_url)
-    # Preserve document-relative coordinates even when screenshot automation
-    # later scrolls to the element. Paint only the selected region.
+    selector = case[key]
+    region = _visible(page, selector, side, excluded, assets, "region", origin_url)
+    full_content = bool(surface) and region.evaluate("e => e === document.body || e === document.documentElement")
+    if full_content and selector.strip().lower() not in ("body", "html", ":root"):
+        raise DesignObservationError("Whole business surfaces must use a reviewed full-page case.")
+    if full_content:
+        selector = surface[key]
+        region = _scope_locator(page, selector)
+        if region.count() != 1 or not region.is_visible():
+            raise DesignObservationError(f"{side}: business root missing, hidden or ambiguous.")
+    # Freeze the position frame before locator.screenshot can scroll the document.
     page.evaluate("() => document.fonts.ready")
-    box = region.evaluate("""e => {
-      const b = e.getBoundingClientRect();
-      return {x:b.x+scrollX,y:b.y+scrollY,width:b.width,height:b.height};
+    position_space, box, origin = region.evaluate("""region => {
+      let space = 'document';
+      let topLayer = null;
+      for (let n = region; n; n = n.assignedSlot || n.parentElement || n.getRootNode().host) {
+        if (getComputedStyle(n).position === 'fixed' && n.getClientRects().length) {
+          // For a rendered HTML box Chromium resolves its fixed containing
+          // block, including transforms, containment and will-change. Body
+          // and the root always have a null offsetParent, regardless of that
+          // block; SVG does not expose this HTML observation.
+          if (!(n instanceof HTMLElement) || n === document.body || n === document.documentElement) {
+            space = 'unknown';
+            break;
+          }
+          if (n.offsetParent === null) {
+            space = 'viewport';
+            break;
+          }
+        }
+        // The top layer does not inherit its DOM ancestors' positioning.
+        if (n.matches(':modal, :popover-open, :fullscreen')) {
+          topLayer = n;
+          break;
+        }
+      }
+      const b = region.getBoundingClientRect();
+      const box = {x:b.x, y:b.y, width:b.width, height:b.height};
+      let origin = null;
+      if (space === 'document') {
+        box.x += scrollX;
+        box.y += scrollY;
+        const main = region.closest('main, [role="main"]');
+        if (main && (!topLayer || topLayer.contains(main))) {
+          const m = main.getBoundingClientRect();
+          origin = {x:m.x + scrollX, y:m.y + scrollY};
+        }
+      }
+      return [space, box, origin];
     }""")
     whole_page = region.evaluate("e => e === document.body || e === document.documentElement")
     extent = region.evaluate("""e => {
@@ -293,19 +347,38 @@ def _measure_page(page, assets, case, side, exclusions, pairs, *, expected_conte
         width, height = extent["scrollWidth"], extent["scrollHeight"]
     if min(width, height) <= 0 or max(width, height) > 8192 or width * height > MAX_PIXELS:
         raise DesignObservationError(f"{side}: retained region exceeds the design observation bounds.")
-    # When CMS supplies the shell, a retained content area can move in the
-    # host document. Its children must still keep their positions *within*
-    # that area. An unrelated missing selector confers no offset exception.
-    origin = region.evaluate("""e => {
-      const main = e.closest('main, [role="main"]');
-      if (!main) return {x:0,y:0};
-      const b = main.getBoundingClientRect();
-      return {x:b.x+scrollX,y:b.y+scrollY};
-    }""")
     controls, control_boxes = design_controls.capture(page, region, MAX_CONTROLS, pairs)
-    mask_style = "\n".join(f":is({s}) {{display:none!important}}" for s in excluded)
+    mask_style = "\n".join(f":is({s}) {{display:none!important}}" for s in removed)
     options = dict(animations="disabled", caret="hide", scale="css", style=mask_style or None)
-    if whole_page:
+    surface_evidence = None
+    if surface:
+        if position_space == "viewport" and (
+            box["x"] < 0 or box["y"] < 0 or
+            box["x"] + box["width"] > case["viewport"]["width"] or
+            box["y"] + box["height"] > case["viewport"]["height"]
+        ):
+            raise DesignObservationError(f"{side}: the complete fixed region is not visible in the viewport.")
+        try:
+            data, surface_evidence = design_content.capture(
+                page, region, case, side, preserved, removed, full_content,
+                max_pixels=MAX_PIXELS, max_asset=MAX_ASSET)
+        except design_content.SurfaceUnavailable as exc:
+            raise DesignObservationError(f"{side}: {exc}") from exc
+        actual = surface_evidence["region"]
+        sx, sy = surface_evidence["scroll"]["x"], surface_evidence["scroll"]["y"]
+        if (box["width"] != actual["width"] or box["height"] != actual["height"] or
+                box["x"] != actual["x"] + (sx if position_space == "document" else 0) or
+                box["y"] != actual["y"] + (sy if position_space == "document" else 0)):
+            raise DesignObservationError("Business geometry changed between measurement and capture.")
+        if position_space == "document":
+            root = surface_evidence["root"]
+            box = {**box, "x": actual["x"] - root["x"], "y": actual["y"] - root["y"]}
+            position_space = "content"
+        elif position_space != "viewport":
+            raise DesignObservationError("Business surface has an unknown coordinate frame.")
+        origin = None
+        width, height = (surface_evidence["clip"][axis] for axis in ("width","height"))
+    elif whole_page:
         data = page.screenshot(full_page=True, **options)
     else:
         data = region.screenshot(**options)
@@ -328,10 +401,11 @@ def _measure_page(page, assets, case, side, exclusions, pairs, *, expected_conte
         def clean():
             return (page.url == initial_url and not forbidden and not assets.issue and not assets.page_error
                     and not page.evaluate('() => Boolean(window.__gargliBlocked)'))
-        scene = (region, case[key], clean)
+        scene = (region, selector, clean)
     return _Observation(box, png.parse(data, {"width": w, "height": h}), controls, origin, extent, masked,
                         design_styles.collect(region), content_observed, control_boxes,
-                        design_axes.collect_tables(region), effects, scene, data if keep_png else None)
+                        design_axes.collect_tables(region), effects, scene, data if keep_png else None,
+                        position_space=position_space, surface_evidence=surface_evidence)
 
 
 def _observe(browser, root, case, side, selected, exclusions, *, route_pairs=(), expected_content=False, retained_contexts=None, keep_png=False):
@@ -380,6 +454,14 @@ def _overlap(image, w, h):
     return png.parse(data, {"width": w, "height": h})
 
 
+def _outside_viewport(frame, viewport):
+    if frame.position_space != "viewport":
+        return False
+    box = frame.box
+    return (box["x"] >= viewport["width"] or box["x"] + box["width"] <= 0
+            or box["y"] >= viewport["height"] or box["y"] + box["height"] <= 0)
+
+
 def _difference(reference, target, case, preview_budget, *, promotions=(), promotion_issues=()):
     a, b = target.pixels, reference.pixels
     w, h = min(a.width, b.width), min(a.height, b.height)
@@ -393,8 +475,17 @@ def _difference(reference, target, case, preview_budget, *, promotions=(), promo
     union = a.width*a.height + b.width*b.height - w*h
     unmatched = union - w*h
     fraction = (changed + unmatched) / union
-    delta = {key: target.box[key] - value for key, value in reference.box.items()}
-    if reference.masked or target.masked:
+    # A real shell exclusion permits document content to move with its main
+    # container. This allowance cannot translate a viewport-fixed overlay.
+    masked = reference.masked or target.masked
+    frames = (("reference", reference), ("current", target))
+    spaces = {key: "main" if masked and frame.content_origin is not None else frame.position_space
+              for key, frame in frames}
+    space = spaces["reference"]
+    comparable = space != "unknown" and space == spaces["current"]
+    box_axes = ("x", "y", "width", "height") if comparable else ("width", "height")
+    delta = {key: target.box[key] - reference.box[key] for key in box_axes}
+    if comparable and space == "main":
         for axis in ("x", "y"):
             delta[axis] -= target.content_origin[axis] - reference.content_origin[axis]
     delta.update({key: target.scroll_extent[key] - value for key, value in reference.scroll_extent.items()})
@@ -409,25 +500,44 @@ def _difference(reference, target, case, preview_budget, *, promotions=(), promo
         if any(issue['reason'] == 'collection_not_proved' for issue in promotion_issues):
             controls['match'] = False
     control_error = not controls["match"]
-    passed = (fraction <= case.get("max_changed_fraction", 0)
-              and box_error <= case.get("geometry_tolerance_px", 1) and not control_error)
+    tolerance = case.get("geometry_tolerance_px", 1)
+    geometry_match = box_error <= tolerance
+    # Locator screenshots can encode identical, unrelated background pixels
+    # for two fixed boxes entirely outside the viewport. Only independently
+    # measured geometry and semantics can establish a mismatch in this case.
+    offscreen = [key for key, frame in frames if _outside_viewport(frame, case["viewport"])]
+    if offscreen:
+        failed = not geometry_match or control_error
+        return {"status": "FAIL" if failed else "UNVERIFIED",
+                "code": "DESIGN_OFFSCREEN_MISMATCH" if failed else "DESIGN_OFFSCREEN_UNVERIFIED",
+                "observed": f"{case['region']}: fixed region outside the viewport on {', '.join(offscreen)}. "
+                            f"Measured CSS pixel deltas {delta}. Controls match: {controls['match']}.",
+                "evidence": "Chromium measured the retained regions before screenshot scrolling.",
+                "visual_evidence": {"position_space": spaces, "offscreen": offscreen,
+                                    "current_minus_reference_px": delta, "control_comparison": controls}}
+    measured_match = fraction <= case.get("max_changed_fraction", 0) and geometry_match and not control_error
+    passed = measured_match and comparable
     details = (f"{case['region']}: {fraction:.4%} changed pixels, target minus reference "
                f"CSS px {delta}. Control comparison {'failed' if control_error else 'passed'} "
                f"({len(target.controls)}/{len(reference.controls)} visible controls, "
                f"{controls['mismatch_count']} mismatched positions, "
                f"{len(controls.get('declared_action_mismatches', []))} differing declared actions, "
                f"{controls['name_additions']['count']} added names retained).")
-    evidence = {"coordinate_space": "retained region CSS pixels",
+    if not comparable:
+        details += f" Position is unverified in the observed frames {spaces}."
+    evidence = {"coordinate_space": "retained region CSS pixels", "position_space": spaces,
                 "viewport": {"width": w, "height": h}, "reference_sha256": b.sha256,
                 "current_sha256": a.sha256, "bbox": diff["bbox"] if diff else None,
                 "patches": diff["patches"] if diff else [], "changed_pixels": changed,
                 "unmatched_extent_pixels": unmatched, "controls_match": not control_error,
                 "control_comparison": controls,
-                "geometry_within_tolerance": box_error <= case.get("geometry_tolerance_px", 1),
+                "geometry_within_tolerance": None if geometry_match and not comparable else geometry_match,
                 "threshold": {"metric":"changed_fraction", "maximum":case.get("max_changed_fraction", 0),
                               "observed":fraction}}
+    if measured_match and not comparable:
+        return {"status": "UNVERIFIED", "code": "DESIGN_POSITION_UNVERIFIED", "observed": details,
+                "evidence": f"sha256:{b.sha256}/{a.sha256}", "visual_evidence": evidence}
     if not passed:
-        tolerance = case.get("geometry_tolerance_px", 1)
         # Pixel bounds describe the common crop. Unmatched area contributes to
         # the score even when the overlapping pixels match.
         axes = {
