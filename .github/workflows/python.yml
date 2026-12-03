@@ -41,6 +41,10 @@ jobs:
           args=(--only-shell)
           if [[ "$RUNNER_OS" == "Linux" ]]; then args+=(--with-deps); fi
           node examples/browser/node_modules/playwright/cli.js install "${args[@]}" chromium
+      - name: Install the scoped HTML design checker
+        run: |
+          python -m pip install '.[design]'
+          python -m playwright install --only-shell chromium
       - name: Exercise checklist, command, browser and visual checks
         env:
           GARGLI_PLAYWRIGHT_CLI: ${{ github.workspace }}/examples/browser/node_modules/playwright/cli.js

@@ -26,24 +26,33 @@ _ITEM_FIELDS = {"id": _TEXT, "basis": _TEXT, "expectation": _TEXT, "checker": _T
                 "case": _TEXT, "evidence_requirements": {**_STRINGS, "minItems": 1}}
 _CHECKLIST = _object({
     "request": _TEXT, "include": {**_STRINGS, "minItems": 1}, "exclude": _STRINGS,
-    "items": {"type": "array", "maxItems": 256, "items": _object({**_ITEM_FIELDS, "browser": _BROWSER}, _ITEM_FIELDS)},
+    "items": {"type": "array", "maxItems": 256, "items": _object({**_ITEM_FIELDS, "browser": _BROWSER, "design_region": _TEXT}, _ITEM_FIELDS)},
 }, ("request", "include", "exclude", "items"))
 
 TOOLS = [
     {
         "name": "gargli_register",
         "description": "Register the complete inline checklist for this project. The operator "
-                       "selects checkers in server configuration. Returns contract and snapshot for "
+                       "selects checkers and the design sources in server configuration. The Core adds design checks from the original brief; use design_region for scoped feature cases. Returns contract and snapshot for "
                        "the first submission. Preserve the criteria across repairs.",
         "inputSchema": _object({"checklist": _CHECKLIST}, ("checklist",)),
     },
     {
         "name": "gargli_submit",
-        "description": "Run the registered checks on the exact contract and snapshot. Give each "
+        "description": "Run the registered checks on the exact contract and snapshot. Wait for all "
+                       "edits and builds to finish first. Submit alone, await the receipt and keep the "
+                       "target unchanged until it returns. Give each "
                        "changed submission a fresh request_id. Follow next_action: on revise, use "
-                       "repair_guidance.focus_items, measured location, and attached comparisons to fix the product. "
+                       "repair_guidance.repair_priority first when present. Address its failing axis, check its "
+                       "close_when and related cases, and preserve passing interactions and keyboard access. "
+                       "If a requirement conflicts, describe the evidence and choose an independently fixable case. "
+                       "Use focus_items, measured location, and attached comparisons to fix the product. "
+                       "For a design repair, read design_diagnostic and compare the labeled reference, current and difference images. "
+                       "Use the measured pixel region, box offsets and control differences to choose an edit. "
+                       "Keep added accessible names. Address the reported role, order, state or interaction difference. "
                        "Keep repair_guidance.protect_items passing and the criteria fixed. Call gargli_status with no arguments "
-                       "for its fresh snapshot and submit again in this conversation. On stop, "
+                       "for its fresh snapshot and submit again in this conversation. On resubmit_stable_snapshot, "
+                       "confirm snapshot_recovery in current status and submit that snapshot once, without edits. On stop, "
                        "report the blocker. For TIME_BUDGET, report the required and remaining reserved seconds "
                        "to the operator. On report, verify current status and summarize.",
         "inputSchema": _object({"contract": _DIGEST, "snapshot": _DIGEST, "request_id": _TEXT},
@@ -79,6 +88,24 @@ class ToolSession:
         if inputs.digest(service.config) != self.config_digest or service.root != self.root:
             raise ValueError("operator configuration changed; review the connection")
         return service
+
+    def resumed_result(self, value):
+        """Recover the archived image owners for the matching, unchanged repair snapshot."""
+        grant = value.get("feedback_resume") or value.get("repair_resume") or {}
+        guide = value.get("repair_guidance") or {}
+        submission = guide.get("submission") or {}
+        if (value.get("issue") or value.get("lineage_stop_reason")
+                or not grant.get("run_id") or grant.get("next_action") != "revise"
+                or guide.get("action") != "revise" or submission.get("run_id") != grant["run_id"]
+                or value.get("snapshot") != submission.get("snapshot")):
+            return None
+        service = self._service(readonly=True)
+        record = service.history.status(grant["run_id"])
+        if (record["lineage"] == service.task and record["input_digest"] == value["snapshot"]
+                and record["contract_digest"] == (grant.get("previous_contract") or value["contract"])
+                and record["state"] == "FINISHED"):
+            return record["result"]
+        return None
 
     def call(self, name, arguments):
         if name == "gargli_register":

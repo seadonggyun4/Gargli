@@ -12,6 +12,9 @@ license = "Apache-2.0"
 license-files = ["LICENSE", "NOTICE"]
 dependencies = []
 
+[project.optional-dependencies]
+design = ["playwright==1.56.0"]
+
 [project.scripts]
 gargli = "gargli.__main__:main"
 gargli-mcp = "gargli.mcp:main"
@@ -21,7 +24,7 @@ gargli-codex-hook = "gargli.codex_hook:main"
 packages = ["gargli"]
 
 [tool.setuptools.package-data]
-gargli = ["layout_probe.cjs"]
+gargli = ["layout_probe.cjs", "design_toggle_probe.js", "design_count_probe.js"]
 
 [tool.setuptools.dynamic]
 version = {attr = "gargli.__version__"}

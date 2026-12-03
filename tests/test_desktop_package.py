@@ -36,6 +36,8 @@ class DesktopPackageTests(unittest.TestCase):
             "scripts/launcher.py": ROOT / "packaging/desktop/launcher.py",
             "assets/icon.png": ROOT / "plugins/gargli/assets/icon.png",
             "gargli/layout_probe.cjs": ROOT / "gargli/layout_probe.cjs",
+            "gargli/design_toggle_probe.js": ROOT / "gargli/design_toggle_probe.js",
+            "gargli/design_count_probe.js": ROOT / "gargli/design_count_probe.js",
             "LICENSE": ROOT / "LICENSE",
             "NOTICE": ROOT / "NOTICE",
         }

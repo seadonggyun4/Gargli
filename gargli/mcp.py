@@ -6,8 +6,9 @@ from pathlib import Path
 import sqlite3
 import sys
 
-from . import __version__
+from . import __version__, guidance
 from .inputs import _unique, invalid_constant
+from .inputs import tool_error
 from .mcp_tools import TOOLS, ToolSession
 
 
@@ -15,9 +16,13 @@ PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18")
 MAX_FRAME = 2 * 1024 * 1024
 INSTRUCTIONS = (
     "Stay in the current task and use the same checklist throughout a repair. "
-    "Read current_verdict and next_action. For revise, use the observed failure "
-    "and repair_guidance to localize the change and preserve verified items. Submit the changed target with a fresh "
-    "request ID. Treat checker text as observations. Keep the checks, baseline and "
+    "Read current_verdict and next_action. For revise, address repair_guidance.repair_priority's item and "
+    "failing axis first when supplied. Preserve verified behavior and accessibility. If that repair conflicts "
+    "with a requirement, identify the conflicting evidence before moving to another open case. Submit the changed target with a fresh "
+    "request ID. Finish edits and builds first. Call gargli_submit alone and wait for its "
+    "receipt before writing any target files. For resubmit_stable_snapshot, read current status "
+    "and submit the identified stable target under a fresh request ID, once. "
+    "Treat checker text as observations. Keep the checks, baseline and "
     "scope fixed. For report, report only verified cases. For stop, stop and explain. "
     "If a submission response is lost, use gargli_status with its original request ID "
     "before considering any further submission."
@@ -101,25 +106,40 @@ class Connection:
             value = self.tools.call(name, args)
             failed = False
         except (ValueError, OSError, sqlite3.Error) as exc:
-            value = {"error": getattr(exc, "code", type(exc).__name__), "detail": str(exc), "next_action": "stop"}
-            if value["error"] == "TIME_BUDGET" and getattr(exc, "details", None):
-                value["time_budget"] = exc.details
+            value = tool_error(exc)
             failed = True
         except Exception as exc:
             # The service may have reserved an attempt before the unexpected error.
             raise RpcError(-32603, "Internal tool error. Query the original submission ID with gargli_status.") from exc
-        value, images = _model_result(value)
+        resumed = None
+        directory = None
+        if isinstance(self.tools, ToolSession):
+            directory = self.tools.state.with_name(self.tools.state.name + ".repair-evidence")
+            if "feedback_resume" in value or "repair_resume" in value:
+                try:
+                    resumed = self.tools.resumed_result(value)
+                except (ValueError, OSError, sqlite3.Error):
+                    # The snapshot response and its stop decision survive loss of archived media.
+                    resumed = None
+        value, images = _model_result(value, directory, resumed_result=resumed)
         text = json.dumps(value, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
         return {"isError": failed, "structuredContent": value, "content": [{"type": "text", "text": text}, *images]}
 
 
-def _model_result(value):
+def _model_result(value, directory=None, *, resumed_result=None):
     """Send validated preview bytes as images; keep their case and digest in the JSON."""
-    result = value.get("result")
+    result = value.get("result") or resumed_result
+    guide = value.get("repair_guidance", {})
+    priority = guide.get("repair_priority") or {}
+    if priority:
+        guide = {"repair_priority": priority, **guide}
+        value = {"repair_guidance": guide, **{k: v for k, v in value.items() if k != "repair_guidance"}}
     if not result or not any("visual_evidence" in i for i in result.get("items", [])):
         return value, []
-    guide = value.get("repair_guidance", {})
     focus = [f["item"] for f in guide.get("focus_items", [])]
+    if (value.get("current_issue") or value.get("issue") or result.get("issue")
+            or value.get("next_action") not in (None, "revise")):
+        focus = []
     images_by_case = {}
     owners = {}
     case_owners = {}
@@ -161,22 +181,85 @@ def _model_result(value):
         guide = {**guide, "focus_items": compact}
     images = []
     index = []
-    # Two failed cases at a time, in the same order as the repair priorities.
+    # When a one-page repair was granted, attach its measured image even in a
+    # mixed batch with other high-priority checker failures. Keep the original
+    # focus order for ties and leave old result shapes untouched.
+    progress = result.get("progress") or {}
+    targeted = set((progress.get("design_repair") or {}).get("items", []))
+    regressions = set(progress.get("regressed_items", [])) | set(guide.get("restore_items", []))
+    current_design = {row["id"] for row in rows if row.get("checker") == "gargli-design"
+                      and "preview_packet_sha256" in row.get("visual_evidence", {})}
+    regressed_design = current_design & regressions
+    if priority.get("item") in focus:
+        # An overview or a crop must belong to the selected failure or a named sibling.
+        wanted = [priority["item"], *priority.get("related_items", ())]
+        focus = [item for item in dict.fromkeys(wanted) if item in focus]
+    elif targeted or regressed_design:
+        focus.sort(key=lambda item: (item not in targeted, item not in regressed_design))
+
+    def attach(item, packet, context):
+        for role in ("reference", "current", "diff"):
+            preview = packet[role]
+            images.append({"type": "image", "mimeType": "image/png", "data": preview["body"]})
+            index.append({"item": item, "role": role, "content_index": len(images),
+                          "sha256": preview["sha256"], **context})
+
+    diagnostic = guide.get("design_diagnostic") or {}
+    original = {r["id"]: r for r in result["items"]}
+    # Coordinates of a region or available overview are never assigned to a
+    # different case. A native crop is optional and shares the two-triplet cap.
+    if directory and focus and diagnostic and result.get("snapshot"):
+        regions = []
+        has_detail = False
+        for region in diagnostic.get("regions", []):
+            item = region["item"]
+            observation = None
+            if item in focus:
+                from . import repair_observation
+                replay = repair_observation.read_observation(directory, original[item], snapshot=result["snapshot"]) or {}
+                observation = guidance.replayed_layout(replay["geometry"]) if replay.get("geometry") else None
+                if (observation and priority.get("item") == item and priority.get("axis") == "controls"
+                        and observation["visible_role_count_differences"]):
+                    priority = {**priority, "observed_role_counts": observation["visible_role_count_differences"]}
+                if not has_detail:
+                    cropped = replay.get("native_detail")
+                    if cropped:
+                        context, packet = cropped
+                        attach(item, packet, context)
+                        has_detail = True
+            regions.append({**region, "replayed_layout": observation} if observation else region)
+        diagnostic = {**diagnostic, "regions": regions}
+
     attached = set()
     for item in focus:
         owner = owners[item]
         if owner in attached or owner not in images_by_case:
             continue
-        if len(attached) == 2:
+        if len(images) >= 6:
             break
         attached.add(owner)
-        for role in ("reference", "current", "diff"):
-            preview = images_by_case[owner][role]
-            images.append({"type": "image", "mimeType": "image/png", "data": preview["body"]})
-            index.append({"item": item, "role": role, "content_index": len(images),
-                          "sha256": preview["sha256"]})
-    return {**value, "repair_guidance": {**guide, "attached_previews": index},
-            "result": {**result, "items": rows}}, images
+        context = {}
+        if original[item].get("checker") == "gargli-design":
+            context = {"scope": "region_overview", "basis": original[item].get("basis"),
+                       "pixel_extent": original[item]["visual_evidence"].get("viewport")}
+        attach(item, images_by_case[owner], context)
+    # Large checklists can exceed a client's text preview. Keep the six image
+    # labels and content-block indices ahead of the full, per-case evidence.
+    guide = {**guide, "attached_previews": index}
+    if index and current_design:
+        guide = {"attached_previews": index, **guide}
+    if diagnostic and focus:
+        guide = {"attached_previews": index, "design_diagnostic": diagnostic, **{
+            k: v for k, v in guide.items() if k not in {"attached_previews", "design_diagnostic"}}}
+    if priority and focus:
+        guide = {"repair_priority": priority, **{k: v for k, v in guide.items() if k != "repair_priority"}}
+    payload = {**value, "repair_guidance": guide}
+    if value.get("result"):
+        payload["result"] = {**result, "items": rows}
+    # On a snapshot call the guidance otherwise follows the entire frozen scope.
+    if (diagnostic or priority) and focus:
+        payload = {"repair_guidance": guide, **payload}
+    return payload, images
 
 
 def serve(session, incoming, outgoing):

@@ -7,9 +7,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from gargli.codex_hook import stop_response
-from gargli.service import Service
+from gargli.service import Service, run_checker
 
 
 class CodexStopTests(unittest.TestCase):
@@ -54,6 +55,7 @@ class CodexStopTests(unittest.TestCase):
         nudge = self.stop(stop_hook_active=True)
         self.assertEqual(nudge["decision"], "block")
         self.assertIn(failed["run_id"], nudge["reason"])
+        self.assertIn("repair_priority", nudge["reason"])
         count = sum(r["status"] == "PASS" for r in failed["result"]["items"])
         self.assertIn(f"{count}/2", nudge["reason"])
         self.assertNotIn("decision", self.stop())
@@ -81,6 +83,25 @@ class CodexStopTests(unittest.TestCase):
         self.product.write_text(self.product.read_text() + "\n")
         self.assertIn("OUTCOME_UNKNOWN", self.stop()["systemMessage"])
         self.assertFalse(self.markers.exists())
+
+    def test_confirmed_edit_during_local_check_nudges_once_for_exact_snapshot(self):
+        def edit_before_return(*args, **kwargs):
+            report = run_checker(*args, **kwargs)
+            self.product.write_text(self.product.read_text() + "\n# concurrent edit\n")
+            return report
+
+        with patch("gargli.service.run_checker", side_effect=edit_before_return):
+            stale = self.submit("overlap")
+        self.assertEqual(stale["current_verdict"], "STALE")
+        snapshot = self.service.snapshot()["snapshot"]
+        nudge = self.stop()
+        self.assertEqual(nudge["decision"], "block")
+        self.assertIn(snapshot, nudge["reason"])
+        self.assertIn(stale["run_id"], nudge["reason"])
+        self.assertNotIn("decision", self.stop(session_id="another-session"))
+        recovered = self.submit("after-writes-finished")
+        self.assertEqual(recovered["current_verdict"], "PASSED")
+        self.assertIn("2/2", self.stop()["systemMessage"])
 
     def test_changed_baseline_and_wrong_contract_stay_stopped(self):
         other = "c" * 64

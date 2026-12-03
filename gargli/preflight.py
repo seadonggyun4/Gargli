@@ -1,6 +1,7 @@
 """Offline operator readiness observations for a fresh QA submission."""
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -173,6 +174,8 @@ def _prerequisites(spec, requirements, observation, environment, snapshot):
 
 
 _HINTS = {
+    "DESIGN_SOURCE_REQUIRED": "Select the user's original instructions and approved design reference; then revise the checklist.",
+    "DESIGN_BROWSER_UNAVAILABLE": "Install the design extra in the selected runner and provision its Chromium.",
     "HISTORY_UNAVAILABLE": "Select an existing registered history.",
     "UNKNOWN_CONTRACT": "Register the operator-reviewed checklist for this task.",
     "HISTORY_BUSY": "Inspect again after the concurrent history change finishes.",
@@ -214,7 +217,8 @@ def _inspect(service, now):
         global_issues.append(current_issue)
     if not items:
         global_issues.append("NO_CHECKS")
-    if set(requirements) - {item["id"] for item in items}:
+    suppressed = frozen.get("design_scope", {}).get("suppressed_items", [])
+    if set(requirements) - {item["id"] for item in [*items, *suppressed]}:
         global_issues.append("UNKNOWN_PREREQUISITE_ITEM")
     budget = None
     unsupported = {}
@@ -234,6 +238,8 @@ def _inspect(service, now):
         spec = service.specs.get(item["checker"], {})
         mode = spec.get("target_mode", "unknown")
         issues = [unsupported[key]] if key in unsupported else []
+        if item["checker"] == "gargli-design" and importlib.util.find_spec("playwright") is None:
+            issues.append("DESIGN_BROWSER_UNAVAILABLE")
         req = requirements.get(key)
         if mode == "external-service" and req is None:
             issues.append("PREREQUISITES_UNDECLARED")
@@ -248,7 +254,8 @@ def _inspect(service, now):
     issue_codes = sorted(set(global_issues) | {code for row in rows for code in row["issues"]})
     reference = ({field: evidence[field] for field in ("source_digest", "observed_at", "expires_at")}
                  if evidence else None)
-    return {"ready": not issue_codes, "evidence_reference": reference, "observation_scope": "offline_advisory", "contract": contract,
+    return {**({"design_scope": frozen["design_scope"]} if "design_scope" in frozen else {}),
+            "ready": not issue_codes, "evidence_reference": reference, "observation_scope": "offline_advisory", "contract": contract,
             "snapshot": snapshot, "budget": budget, "items": rows, "issues": global_issues,
             "remediation": {code: _hint(code) for code in issue_codes}}
 

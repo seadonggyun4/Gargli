@@ -175,7 +175,7 @@ class LayoutEvidenceTests(unittest.TestCase):
         self.spec.update(version="1",target_mode="local-process")
         cfg.write_text(json.dumps({"task":"alias","root":".","target":["product"], "baseline":["judge.py","cases.json"],
                                    "environment":"local","checkers":{"ui":self.spec}}))
-        check = {"include":["ui"], "exclude":[], "request":"Check two related requirements", "items":[
+        check = {"include":["two recorded layout observations"], "exclude":[], "request":"Check two related requirements", "items":[
             {"id":k, "checker":"ui", "case":"view", "expectation":"matches design", "basis":"baseline",
              "evidence_requirements":["case_result"]} for k in ("one","two")]}
         session = ToolSession(cfg)

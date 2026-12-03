@@ -1,10 +1,14 @@
 """The CLI uses this service for registration, inspection and read-only status."""
 from collections import defaultdict
+from contextlib import nullcontext
 from datetime import datetime, timezone
 import os
+import tempfile
+import time
 from pathlib import Path
 
-from . import checkpoints, guidance, inputs, layout, progress
+from . import checkpoints, design_inventory, design_previews, design_runner, design_scope, guidance, inputs, layout, progress, relocation
+from . import repair_observation
 from .adapters import ADAPTER_VERSION, CHECKER_FAULT_CODES, FORMATS, run_checker
 from .history import History, HistoryError
 from .visual import PreviewBudget
@@ -59,6 +63,8 @@ class Service:
     def __init__(self, config_path, state_path, *, readonly=False):
         self.path = Path(config_path).absolute()
         self.config, self.root, self.specs = inputs.settings(self.path)
+        if "design" in self.config:
+            self.specs[design_runner.CHECKER] = design_runner.checker_spec()
         state = Path(state_path).absolute()
         self.store = state.with_name(state.name + ".checkpoints")
         for name in self.config["target"] + self.config["baseline"]:
@@ -69,7 +75,7 @@ class Service:
         self.task = self.config["task"]
         self.history = History(state, readonly=readonly)
 
-    def _criteria(self, *, selected_files=None, checker_digests=None):
+    def _criteria(self, *, selected_files=None, checker_digests=None, relocations=()):
         baselines = [(self.root / path).resolve() for path in self.config["baseline"]]
         checker_files = {}
         hashes = dict(selected_files or {}) if checker_digests is not None else selected_files
@@ -80,13 +86,24 @@ class Service:
                 checker_files[key] = files
                 for file in files:
                     hashes.setdefault(file, None)
+        affected = {}
+        for record in relocations:
+            relocation.verify(record)
+            for key in record["checkers"]:
+                # Preserve the registered logical identity only after independently
+                # verifying the replacement's bytes. The actual path goes in the run receipt.
+                affected[key] = [record["original"], record["original"], record["sha256"]]
+        programs = inputs.programs({k: v for k, v in self.specs.items() if k not in affected}, self.root)
         criteria = {
             "adapter_version": ADAPTER_VERSION,
             "config": inputs.digest(self.config),
             "root": str((self.path.parent / self.config["root"]).resolve(strict=True)),
             "baseline": inputs.inventory(self.root, self.config["baseline"], selected_files=hashes),
-            "programs": inputs.programs(self.specs, self.root),
+            "programs": {**programs, **affected},
         }
+        if "design" in self.config:
+            criteria["design_adapter_version"] = 1
+            criteria["design_runtime"] = design_runner.runtime_identity()
         # An older contract could name this format while it was still unsupported.
         # Enabling its execution requires a new registration under explicit review.
         if any(spec["format"] == "playwright-browser" for spec in self.specs.values()):
@@ -113,11 +130,81 @@ class Service:
             selected_files.update({file: hashes[file] for file in selected_files})
         return criteria
 
+    def executable_relocations(self):
+        head, _ = self.history.contract(self.task)
+        records = self.history.executable_relocations(self.task, head)
+        return {"contract": head, "relocations": [{**r, "review_sha256": inputs.digest(r)} for r in records]}
+
+    def relocate_executable(self, contract, original, replacement, sha256, reason, *, approved=None):
+        head, frozen = self.history.contract(self.task)
+        if contract != head:
+            raise HistoryError("STALE_CONTRACT")
+        if inputs.digest(inputs.load(self.path)) != frozen["criteria"]["config"]:
+            raise HistoryError("CHECKER_CHANGE_REVIEW_REQUIRED")
+        record = relocation.selection(self.task, head, self.specs, frozen["criteria"],
+                                      original, replacement, sha256, reason)
+        existing = self.history.executable_relocations(self.task, head)
+        prior = next((r for r in existing if r["original"] == record["original"]), None)
+        if prior and prior != record:
+            raise HistoryError("RELOCATION_CONFLICT")
+        if self._criteria(relocations=existing if prior else [*existing, record]) != frozen["criteria"]:
+            raise HistoryError("CHECKER_CHANGE_REVIEW_REQUIRED")
+        review = inputs.digest(record)
+        if approved is not None:
+            if approved != review:
+                raise HistoryError("RELOCATION_DIGEST_MISMATCH")
+            self.history.record_executable_relocation(record)
+        return {**record, "review_sha256": review, "applied": bool(prior or approved)}
+
     def register(self, contract, *, previous=None, reason=None):
         contract = inputs.checklist(contract)
-        inputs.browser_scope(contract["items"], self.config["target"], self.config["baseline"])
         reviewed = dict.fromkeys(self.specs) if previous is not None else None
-        frozen = {"checklist": contract, "criteria": self._criteria(checker_digests=reviewed)}
+        selections = []
+        if previous is None:
+            try:
+                active_head, _ = self.history.contract(self.task)
+            except HistoryError as exc:
+                if exc.code != "UNKNOWN_CONTRACT":
+                    raise
+            else:
+                selections = self.history.executable_relocations(self.task, active_head)
+        criteria = self._criteria(checker_digests=reviewed, relocations=selections)
+        if any(item["checker"] == design_runner.CHECKER or item["id"].startswith("design:")
+               for item in contract["items"]):
+            raise ValueError("Design cases are generated from the original design sources")
+        frozen = {"checklist": contract, "criteria": criteria}
+        if "design" in self.config:
+            with tempfile.TemporaryDirectory(prefix="gargli-design-scope-") as stage:
+                baseline = inputs.inventory(self.root, self.config["baseline"], copy_to=stage)
+                if baseline != criteria["baseline"]:
+                    raise ValueError("Design inputs changed during registration")
+                scope = design_scope.compile_scope(Path(stage).resolve(strict=True), self.config)
+            accepted, suppressed = [], []
+            for item in contract["items"]:
+                exclusion = design_scope.excluded_item(item, scope)
+                if exclusion:
+                    suppressed.append({"id": item["id"], "reason": exclusion})
+                else:
+                    accepted.append(item)
+            design_scope.check_dispatch(contract["items"], accepted, scope, self.specs)
+            contract = inputs.checklist({**contract, "items": accepted + scope["items"]})
+            frozen["checklist"] = contract
+            frozen["design_cases"] = scope["cases"]
+            frozen["design_excluded_aliases"] = scope["excluded_aliases"]
+            frozen["design_scope"] = {
+                key: scope[key] for key in ("request_sha256", "manifest_sha256", "excluded",
+                                            "unmatched_exclusions", "excluded_cases")
+            }
+            frozen["design_scope"].update(required_items=[item["id"] for item in scope["items"]],
+                                          suppressed_items=suppressed)
+            if criteria != self._criteria(relocations=selections):
+                raise ValueError("Design inputs changed during registration; review the new sources")
+        elif design_inventory.needs_sources(self.config, contract):
+            raise ValueError("DESIGN_SOURCE_REQUIRED: select the original request and design reference "
+                             "in the project configuration before reporting UI completion")
+        elif any("design_region" in item for item in contract["items"]):
+            raise ValueError("DESIGN_SOURCE_REQUIRED: design_region requires design inputs")
+        inputs.browser_scope(contract["items"], self.config["target"], self.config["baseline"])
         # Reopening a checklist preserves the exact policy version that was reviewed.
         try:
             _, active = self.history.contract(self.task)
@@ -128,14 +215,18 @@ class Service:
         if previous is None and active and all(active.get(k) == v for k, v in frozen.items()):
             frozen = active
         else:
-            frozen["repair_policy"] = progress.repair_policy(self.config.get("repair"))
+            frozen["repair_policy"] = progress.repair_policy(self.config.get("repair"),
+                                                            scoped_design=bool(frozen.get("design_cases")))
         signature = inputs.digest(frozen)
         self.history.register(self.task, signature, frozen, previous=previous, reason=reason,
                               checker_digests=reviewed, checker_review_files={
                                   key: sorted(spec.get("review_files", ())) for key, spec in self.specs.items()})
         unknown = sorted({i["checker"] for i in contract["items"]} - self.specs.keys())
-        return {"task": self.task, "contract": signature, "unsupported_checkers": unknown,
-                "items": len(contract["items"])}
+        registered = {"task": self.task, "contract": signature, "unsupported_checkers": unknown,
+                      "items": len(contract["items"])}
+        if "design_scope" in frozen:
+            registered["design_scope"] = frozen["design_scope"]
+        return registered
 
     def _verify_resume_copy(self, source_path, frozen, current):
         """Allow the same configuration in a copied tree, including mirrored checker entrypoints."""
@@ -146,9 +237,10 @@ class Service:
         # Reconstruct the original config from the selected one, permitting only
         # argv[0] relocations with the same relative layout and executable bytes.
         checked = dict(self.config, checkers={})
-        if old["checkers"].keys() != self.specs.keys():
+        if (old["checkers"].keys() != self.config["checkers"].keys()
+                or prior["programs"].get(design_runner.CHECKER) != current["programs"].get(design_runner.CHECKER)):
             raise HistoryError("PROGRESS_CRITERIA_CHANGED")
-        for key, spec in self.specs.items():
+        for key, spec in self.config["checkers"].items():
             original = old["checkers"][key]["argv"][0]
             selected = spec["argv"][0]
             before, after = prior["programs"][key], current["programs"][key]
@@ -184,14 +276,32 @@ class Service:
             raise HistoryError("PROGRESS_RESUME_DIGEST_MISMATCH")
         return self.history.resume_progress(self.task, **args, apply=True)
 
-    def _current(self, frozen, *, selected_files=None, checker_digests=None):
+    def resume_feedback(self, contract, run_id, snapshot, reason, *, approved=None):
+        """Review newly available feedback on a settled design repair without revising its contract."""
+        head, frozen = self.history.contract(self.task)
+        if head != contract:
+            raise HistoryError("STALE_CONTRACT")
+        target, issue = self._current(frozen)
+        if issue or target != snapshot:
+            raise HistoryError(issue or "TARGET_CHANGED")
+        review = self.history.resume_feedback(self.task, contract, run_id, snapshot, reason, approved=approved)
+        if approved is not None:
+            self._capture_repair_detail(frozen, self.history.status(run_id))
+        return review
+
+    def _current(self, frozen, *, selected_files=None, checker_digests=None, relocations=None):
         try:
+            if relocations is None:
+                relocations = self.history.executable_relocations(self.task, inputs.digest(frozen))
             if (inputs.digest(inputs.load(self.path)) != frozen["criteria"]["config"]
-                    or self._criteria(selected_files=selected_files, checker_digests=checker_digests)
+                    or self._criteria(selected_files=selected_files, checker_digests=checker_digests,
+                                      relocations=relocations)
                     != frozen["criteria"]):
                 return None, "CHECKER_CHANGE_REVIEW_REQUIRED"
         except (OSError, ValueError):
             return None, "CHECKER_CHANGE_REVIEW_REQUIRED"
+        if "design_scope" not in frozen and design_inventory.needs_sources(self.config, frozen["checklist"]):
+            return None, "DESIGN_SOURCE_REQUIRED"
         try:
             return inputs.inventory(self.root, self.config["target"], selected_files=selected_files), None
         except (OSError, ValueError):
@@ -205,6 +315,21 @@ class Service:
                                         next_calls=budget["required_calls"])
         reply = {"contract": signature, "snapshot": target, "issue": issue, "lineage_stop_reason": stop,
                  "time_budget": budget}
+        if not issue and not stop:
+            latest = self.history.latest(self.task, signature)
+            if latest and latest["stop_reason"] == "NO_PROGRESS":
+                review = self.history.active_feedback_review(self.task, signature, latest["run_id"])
+                if review:
+                    unchanged = target == latest["input_digest"]
+                    reply["feedback_resume"] = {"run_id": latest["run_id"], "review_sha256": review["review_sha256"],
+                                                "next_action": "revise" if unchanged else "submit"}
+                    if unchanged:
+                        reply["repair_guidance"] = self._repair_guidance(view({**latest, "stop_reason": None}, None))
+            recovery = self._snapshot_recovery(signature, target, budget, latest)
+            if recovery:
+                reply["snapshot_recovery"] = recovery
+        if "design_scope" in frozen:
+            reply["design_scope"] = frozen["design_scope"]
         if frozen.get("repair_policy", {}).get("version") == 3 and not include_budget_history:
             resume = self.history.resume_context(self.task, signature)
             if resume:
@@ -221,6 +346,19 @@ class Service:
                                   stop_reason=None, current_verdict="CHANGES_REQUIRED", next_action=action)
                     reply["repair_guidance"] = guidance.describe(advice, comparison)
         return reply
+
+    def _snapshot_recovery(self, signature, target, budget, run):
+        if not run or (run.get("result") or {}).get("snapshot_recovery_allowed") is not True:
+            return None
+        if run["state"] != "FINISHED" or run["contract_digest"] != signature or target == run["input_digest"]:
+            return None
+        _, issues = self.history.preview_reservation(self.task, signature, target,
+            calls=budget["required_calls"], seconds=budget["required_seconds"])
+        if issues:
+            return None
+        return {"run_id": run["run_id"], "submitted_snapshot": run["input_digest"],
+                "observed_after": run["result"]["observed_after"], "snapshot": target,
+                "next_action": "resubmit_stable_snapshot"}
 
     def _plan(self, frozen):
         cases = defaultdict(dict)
@@ -277,17 +415,36 @@ class Service:
             return self._refusal("STALE", "CONTRACT_CHANGED")
         target, issue = self._current(frozen)
         if issue:
+            if issue == "DESIGN_SOURCE_REQUIRED":
+                return {**self._refusal("BLOCKED", issue), "next_action": "provide_design_sources"}
             return self._refusal("BLOCKED" if issue.startswith("CHECKER") else "STALE", issue)
         if snapshot != target:
             return self._refusal("STALE", "TARGET_CHANGED")
         cases, unsupported = self._plan(frozen)
         # The contract already binds environment, commands, baselines and runner bytes.
         calls, seconds = self._reservation(cases)
-        fresh, run = self.history.begin(self.task, head, request, target, calls=calls, seconds=seconds)
+        recovery_parent = None
+        previous = self.history.latest(self.task, head)
+        if previous and (previous.get("result") or {}).get("snapshot_recovery_allowed") is True:
+            # The initial current inventory and this second inventory bound a
+            # short quiet interval. During and after execution the usual checks
+            # still detect later writes. A failed sample spends no reservation.
+            time.sleep(0.25)
+            settled, issue = self._current(frozen)
+            if issue or settled != target:
+                return self._refusal("STALE" if not issue else "BLOCKED", issue or "TARGET_NOT_STABLE")
+            recovery_parent = previous["run_id"]
+        fresh, run = self.history.begin(self.task, head, request, target, calls=calls, seconds=seconds,
+                                        recovery_run_id=recovery_parent)
         if not fresh:
             return self.status(run["run_id"])
+        # The reservation and operator publication both use the history writer
+        # lock. An active or uncertain attempt prevents a new selection.
+        relocations = self.history.executable_relocations(self.task, head)
+        executions = {key: record for record in relocations for key in record["checkers"]}
         started = now()
         reports = {}
+        design_packets = {}
         preview_budget = PreviewBudget()
         layout_budget = layout.Budget()
         uncertain = False
@@ -319,13 +476,28 @@ class Service:
             elif "service_binding" in spec:
                 options = {"service_snapshot": target, "service_guard": service_guard}
             checker_digest = {key: None}
-            observed_target, issue = self._current(frozen, selected_files=hashes, checker_digests=checker_digest)
+            observed_target, issue = self._current(frozen, selected_files=hashes, checker_digests=checker_digest,
+                                                   relocations=relocations)
             if issue or observed_target != target:
                 change = issue or "TARGET_CHANGED"
                 break
             binary = frozen["criteria"]["programs"][key][0]
-            reports[key] = run_checker({**spec, "argv": [binary, *spec["argv"][1:]]}, list(selected),
-                                       self.root, preview_budget=preview_budget, layout_budget=layout_budget, **options)
+            if key == design_runner.CHECKER and "design_cases" in frozen:
+                reports[key] = design_runner.run(self.root, self.config, spec, frozen["design_cases"],
+                                                 frozen["criteria"]["baseline"], target, preview_packets=design_packets)
+            else:
+                record = executions.get(key)
+                try:
+                    with (relocation.staged(record, self.root) if record else nullcontext(binary)) as executable:
+                        reports[key] = run_checker({**spec, "argv": [executable, *spec["argv"][1:]]},
+                                                   list(selected), self.root, preview_budget=preview_budget,
+                                                   layout_budget=layout_budget, **options)
+                except relocation.RelocationError as exc:
+                    change = exc.issue
+                    break
+                if record:
+                    reports[key]["receipt"]["executable_relocation"] = relocation.receipt(record)
+                design_scope.guard_observations(reports[key]["cases"], frozen.get("design_excluded_aliases", {}))
             if any(case["code"] in CHECKER_FAULT_CODES for case in reports[key]["cases"].values()):
                 reports[key]["receipt"]["checker_input_digest"] = checker_digest[key]
                 reports[key]["receipt"]["checker_review_files"] = sorted(spec.get("review_files", ()))
@@ -359,12 +531,12 @@ class Service:
                     observed = {**observed, "visual_evidence": {**shared, "preview_item_id": owner}}
             rows.append({**item, **observed})
         actual, issue = self._current(frozen)
-        issue = change or issue
+        issue = issue or change or ("TARGET_CHANGED" if actual != target else None)
         if self.history.contract(self.task)[0] != head:
             issue = "CONTRACT_CHANGED"
         decision = verdict(rows)
         if actual != target or issue:
-            decision = "BLOCKED" if issue == "CHECKER_CHANGE_REVIEW_REQUIRED" else "STALE"
+            decision = "BLOCKED" if issue in {"CHECKER_CHANGE_REVIEW_REQUIRED", "CHECKER_STAGING_UNAVAILABLE"} else "STALE"
         elif not uncertain and any("checker_input_digest" in report["receipt"] for report in reports.values()):
             decision, issue = "BLOCKED", "CHECKER_REVIEW_REQUIRED"
         if uncertain and decision == "PASSED":
@@ -376,6 +548,11 @@ class Service:
                   "feedback": feedback(rows),
                   "receipts": {k: {**v["receipt"], "checker_version": self.specs[k]["version"]}
                                for k, v in reports.items()}}
+        if "design_scope" in frozen:
+            result["design_scope"] = frozen["design_scope"]
+            result["design_observation_scope"] = "local-build"
+            # This submission already benefits from retained design-repair diagnostics.
+            result["design_feedback_revision"] = 1
         if any("service_binding" in report["receipt"] for report in reports.values()):
             result["service_observation_scope"] = "during_run_only"
         if "repair_policy" in frozen and self.history.preview_best(run["run_id"], result, uncertain,
@@ -383,11 +560,79 @@ class Service:
             try:
                 result["checkpoint"] = checkpoints.capture(self.store, self.root, self.config["target"], target)
             except (OSError, ValueError):
-                result.update(verdict="BLOCKED", issue="CHECKPOINT_UNAVAILABLE")
+                actual, issue = self._current(frozen)
+                if not issue and actual != target:
+                    result.update(verdict="STALE", issue="TARGET_CHANGED", observed_after=actual)
+                else:
+                    result.update(verdict="BLOCKED", issue=issue or "CHECKPOINT_UNAVAILABLE")
+        if design_packets and result["verdict"] == "CHANGES_REQUIRED" and not issue and not uncertain:
+            comparison, assessed_stop = self.history.preview_progress(run["run_id"], result)
+            if comparison and comparison.get("state") != "blocked":
+                # The reservation remains OUTCOME_UNKNOWN until finish commits. Choose
+                # images from the settled assessment; this view never authorizes a retry.
+                provisional = {**run, "state": "FINISHED", "stop_reason": assessed_stop,
+                               "result": {**result, "progress": comparison}}
+                priority = self._repair_guidance(view(provisional, None)).get("repair_priority")
+                preview_order = comparison
+                if priority:
+                    # Give the chosen case the first available overview without modifying progress or the grant.
+                    preview_order = {**comparison, "design_repair": {"items": [priority["item"]]}}
+                design_previews.retain(rows, frozen["design_cases"], design_packets, preview_order,
+                                       previous, run["attempt"])
         failures = [(r["id"], r["checker"] + "@" + self.specs.get(r["checker"], {}).get("version", "?"),
                      r["code"]) for r in rows if r["status"] != "PASS"]
-        finished = self.history.finish(run["run_id"], result, failures=failures, uncertain=uncertain)
+        settled_target_change = (
+            result["verdict"] == "STALE" and result["issue"] == "TARGET_CHANGED" and not uncertain
+            and bool(cases) and not unsupported
+            and all(self.specs[key]["target_mode"] == "local-process" for key in cases)
+            and all(self._settled_local_report(report) for report in reports.values()))
+        finished = self.history.finish(run["run_id"], result, failures=failures, uncertain=uncertain,
+                                       settled_target_change=settled_target_change)
+        if not finished["stop_reason"]:
+            self._capture_repair_detail(frozen, finished)
         return self.status(finished["run_id"])
+
+    def _capture_repair_detail(self, frozen, run):
+        """Replay one local failed region for repair feedback after the score is final."""
+        result = run.get("result") or {}
+        if (run["state"] != "FINISHED" or result.get("verdict") != "CHANGES_REQUIRED"
+                or result.get("issue") or not frozen.get("design_cases")):
+            return
+        try:
+            guide = self._repair_guidance(view({**run, "stop_reason": None}, None))
+            regions = (guide.get("design_diagnostic") or {}).get("regions", [])
+            if not regions:
+                return
+            priority = guide.get("repair_priority") or {}
+            region = priority.get("item", regions[0]["item"])
+            if region not in {r["item"] for r in regions}:
+                return
+            row = next(r for r in result["items"] if r["id"] == region)
+            store = self.history.path.with_name(self.history.path.name + ".repair-evidence")
+            # Older projects may locate state next to an inventoried directory.
+            if any(store.resolve().is_relative_to((self.root / name).resolve())
+                   for name in self.config["target"] + self.config["baseline"]):
+                return
+            repair_observation.replay(self.root, self.config, frozen, row,
+                                      snapshot=run["input_digest"], destination=store, axis=priority.get("axis"))
+        except (OSError, ValueError, RuntimeError):
+            # Optional diagnostics cannot invalidate an already committed score.
+            return
+
+    @staticmethod
+    def _settled_local_report(report):
+        receipt = report["receipt"]
+        if receipt.get("outcome_unknown") or "checker_input_digest" in receipt:
+            return False
+        if receipt["reason"] == "TARGET_CHANGED":
+            # The built-in scorer rejected its staging copy before observation.
+            return receipt.get("format") == "design-html"
+        if receipt["reason"] != "EXITED":
+            return False
+        rows = report["cases"].values()
+        failed = any(row["status"] == "FAIL" for row in rows)
+        return all(row["status"] in {"PASS", "FAIL"} or (failed and row["code"] == "CHECKER_EXIT")
+                   for row in rows)
 
     def status(self, run_id):
         run = self.history.status(run_id)
@@ -399,7 +644,7 @@ class Service:
         decision = None
         if head != run["contract_digest"]:
             decision, issue = "STALE", "CONTRACT_CHANGED"
-        elif issue == "CHECKER_CHANGE_REVIEW_REQUIRED":
+        elif issue in ("CHECKER_CHANGE_REVIEW_REQUIRED", "DESIGN_SOURCE_REQUIRED"):
             decision = "BLOCKED"
         elif issue or target != run["input_digest"]:
             decision, issue = "STALE", issue or "TARGET_CHANGED"
@@ -411,10 +656,26 @@ class Service:
             # The original receipt remains immutable. Its stop governed the old
             # limit; advice for the current run uses the reviewed limit instead.
             run = {**run, "recorded_stop_reason": run["stop_reason"], "stop_reason": None}
+        review = None
+        if run["stop_reason"] == "NO_PROGRESS" and not stop and head == run["contract_digest"]:
+            review = self.history.active_feedback_review(self.task, head, run_id)
+            if review:
+                run = {**run, "recorded_stop_reason": run["stop_reason"], "stop_reason": None}
         response = view(run, decision)
         response.update(current_issue=issue, lineage_stop_reason=stop, time_budget=budget)
+        if review:
+            response["feedback_review_sha256"] = review["review_sha256"]
+            if issue == "TARGET_CHANGED":
+                response["next_action"] = "submit"
         if stop:
             response["next_action"] = "stop"
+        elif (issue == "TARGET_CHANGED" and (run.get("result") or {}).get("snapshot_recovery_allowed")
+              and self.history.latest(self.task, head)["run_id"] == run_id):
+            recovery = self._snapshot_recovery(head, target, budget, run)
+            if recovery:
+                response.update(next_action=recovery["next_action"], snapshot_recovery=recovery)
+        elif issue == "DESIGN_SOURCE_REQUIRED":
+            response["next_action"] = "provide_design_sources"
         elif "repair_policy" in frozen and response["current_verdict"] == "CHANGES_REQUIRED":
             latest = self.history.latest(self.task, head)
             if latest and latest["run_id"] != run_id:
@@ -426,16 +687,22 @@ class Service:
             # Project legacy instructions into observations without rewriting the receipt.
             response["result"] = {**result, "feedback": [
                 {k: v for k, v in f.items() if k != "required_input"} for f in result["feedback"]]}
+        return {"repair_guidance": self._repair_guidance(response), **response}
+
+    def _repair_guidance(self, response):
+        result = response.get("result") or {}
         comparison_id = (result.get("progress") or {}).get("compared_to_run_id")
         compared = self.history.status(comparison_id) if comparison_id else None
         previous = None
         if (response["current_verdict"] == "CHANGES_REQUIRED"
-                and any(row.get("layout_evidence") for row in result.get("items", []))):
-            if compared and compared["attempt"] == run["attempt"] - 1:
+                and ((result.get("progress") or {}).get("design_repair")
+                     or any(row.get("layout_evidence") or (row.get("checker") == "gargli-design"
+                            and row["status"] == "FAIL") for row in result.get("items", [])))):
+            if compared and compared["attempt"] == response["attempt"] - 1:
                 previous = compared
             else:
-                previous = self.history.latest(self.task, run["contract_digest"], before=run["attempt"])
-        return {"repair_guidance": guidance.describe(response, compared, previous=previous), **response}
+                previous = self.history.latest(self.task, response["contract_digest"], before=response["attempt"])
+        return guidance.describe(response, compared, previous=previous)
 
     def recover_best(self, run_id, destination, *, candidate="best"):
         run = self.history.status(run_id)

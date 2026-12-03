@@ -20,6 +20,8 @@
 1. **Frontend design and requirements.** The agent turns the HTML mockup and product brief into a checklist. Check the rendered page against the design at the specified screen sizes, and exercise the interactions and states required by the brief.
 2. **Source implementation.** Run the project's existing tests on the submitted code to verify individual requirements. For example, an invalid login should return HTTP 401 without issuing a session cookie.
 
+For UI projects, connect the original brief and HTML prototype to add required design comparisons. Explicit CMS exclusions apply across checks and repairs. A retained content mismatch blocks completion even when every functional check passes. [Design scope and setup](docs/design-scope.md)
+
 ## Architecture and design patterns
 
 Gargli is a modular Python application that runs locally. The CLI and MCP server share one QA service. In a development conversation, Codex or Claude edits the product and Gargli checks each submitted version against the registered criteria.

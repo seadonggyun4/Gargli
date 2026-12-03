@@ -21,7 +21,7 @@ def check_artifacts(repo, dist, wheel_dir):
     wheel, = wheel_dir.glob("*.whl")
     sdist, = dist.glob("*.tar.gz")
     pure_modules = {path.relative_to(repo).as_posix() for path in (repo / "gargli").rglob("*.py")}
-    payload = pure_modules | {"gargli/layout_probe.cjs"}
+    payload = pure_modules | {"gargli/layout_probe.cjs", "gargli/design_count_probe.js", "gargli/design_toggle_probe.js"}
     with zipfile.ZipFile(wheel) as archive:
         members = archive.namelist()
         packaged = {name for name in members if ".dist-info/" not in name}
@@ -32,7 +32,8 @@ def check_artifacts(repo, dist, wheel_dir):
                 raise ValueError(f"wheel module differs from the checkout: {name}")
         metadata, = [name for name in members if name.endswith(".dist-info/METADATA")]
         record = BytesParser().parsebytes(archive.read(metadata))
-        if record["License-Expression"] != "Apache-2.0" or record.get_all("Requires-Dist"):
+        if record["License-Expression"] != "Apache-2.0" or set(record.get_all("Requires-Dist", [])) != {
+                'playwright==1.56.0; extra == "design"'}:
             raise ValueError("wheel license or runtime dependencies differ from the package contract")
         for name in ("LICENSE", "NOTICE"):
             member, = [m for m in members if m.endswith(".dist-info/licenses/" + name)]
@@ -62,7 +63,7 @@ def check_artifacts(repo, dist, wheel_dir):
                     if archive.extractfile(entry).read() != (repo / relative).read_bytes():
                         raise ValueError(f"source archive example has different bytes: {relative}")
     required = {"LICENSE", "NOTICE", "pyproject.toml", "setup.cfg", "README.md", "README.ko.md",
-                "docs/qa.md", "docs/compose.md", "docs/mcp.md", "docs/progress-aware-repair.ko.md"}
+                "docs/qa.md", "docs/design-scope.md", "docs/design-toggle-evidence.md", "docs/compose.md", "docs/mcp.md", "docs/progress-aware-repair.ko.md"}
     if not (payload | sample_files | required) <= source_files:
         raise ValueError("source distribution is missing package, notices, guides or examples")
     return wheel, sdist

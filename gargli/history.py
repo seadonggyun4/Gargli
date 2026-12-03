@@ -8,7 +8,7 @@ from pathlib import Path
 import sqlite3
 from uuid import uuid4
 
-from . import inputs, progress
+from . import guidance, inputs, progress
 
 
 class HistoryError(ValueError):
@@ -181,8 +181,12 @@ class History:
                 or frozen['version'] not in (1, 2, 3)):
             raise HistoryError('UNSUPPORTED_REPAIR_POLICY')
         try:
-            normalized = progress.repair_policy({k: v for k, v in frozen.items() if k != 'version'},
-                                                version=frozen['version'])
+            scoped = 'design_recovery' in frozen
+            if scoped and (not contract.get('design_cases') or type(frozen['design_recovery']) is not int):
+                raise ValueError('Design recovery requires frozen design cases and an integer version')
+            normalized = progress.repair_policy(
+                {k: v for k, v in frozen.items() if k not in ('version', 'design_recovery')},
+                version=frozen['version'], scoped_design=scoped)
         except ValueError as exc:
             raise HistoryError('INVALID_REPAIR_POLICY') from exc
         if normalized != frozen:
@@ -259,6 +263,35 @@ class History:
             if head is not None:
                 self._record_checker_review(db, lineage, contract_digest, reason,
                                             checker_digests, checker_review_files)
+
+    def executable_relocations(self, lineage, contract):
+        with closing(self._connect()) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='executable_relocations'").fetchone() is None:
+                return []
+            return [json.loads(row[0]) for row in db.execute(
+                "SELECT body FROM executable_relocations WHERE lineage=? AND contract=? ORDER BY original",
+                (lineage, contract))]
+
+    def record_executable_relocation(self, record):
+        scope = record['task'], record['contract'], record['original']
+        body = _json(record)
+        with self._write() as db:
+            if self._lineage(db, scope[0])['head'] != scope[1]:
+                raise HistoryError('STALE_CONTRACT')
+            db.execute("""CREATE TABLE IF NOT EXISTS executable_relocations (
+                lineage TEXT NOT NULL, contract TEXT NOT NULL, original TEXT NOT NULL,
+                body TEXT NOT NULL, recorded_at TEXT NOT NULL, PRIMARY KEY(lineage,contract,original),
+                FOREIGN KEY(lineage,contract) REFERENCES contracts(lineage,digest))""")
+            prior = db.execute("SELECT body FROM executable_relocations WHERE lineage=? AND contract=? AND original=?",
+                               scope).fetchone()
+            if prior:
+                if prior[0] != body:
+                    raise HistoryError('RELOCATION_CONFLICT')
+                return
+            if db.execute("SELECT 1 FROM runs WHERE lineage=? AND state='OUTCOME_UNKNOWN' LIMIT 1",
+                          (scope[0],)).fetchone():
+                raise HistoryError('OUTCOME_UNKNOWN')
+            db.execute("INSERT INTO executable_relocations VALUES (?,?,?,?,?)", (*scope, body, _now()))
 
     def contract(self, lineage):
         with closing(self._connect()) as db:
@@ -406,6 +439,89 @@ class History:
             return event
 
     @staticmethod
+    def _feedback_review(db, contract, run_id):
+        table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='feedback_reviews'").fetchone()
+        if table:
+            row = db.execute('SELECT receipt FROM feedback_reviews WHERE contract=? AND run_id=?',
+                             (contract, run_id)).fetchone()
+            if row:
+                return json.loads(row[0])
+        return None
+
+    def active_feedback_review(self, lineage, contract, run_id):
+        """Advice about a waiver exists only while the reviewed stop is the latest reservation."""
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN')
+            last = db.execute('SELECT run_id FROM runs WHERE lineage=? ORDER BY attempt DESC LIMIT 1',
+                              (lineage,)).fetchone()
+            if last and last[0] == run_id and self._lineage(db, lineage)['head'] == contract:
+                return self._feedback_review(db, contract, run_id)
+            return None
+
+    def resume_feedback(self, lineage, contract, run_id, snapshot, reason, *, approved=None):
+        """One exact operator review per contract. Admission still reserves each run normally."""
+        if approved is not None and self.readonly:
+            raise HistoryError('READ_ONLY_HISTORY')
+        inputs.word(reason)
+        with closing(self._connect()) as db, db:
+            db.execute('BEGIN IMMEDIATE' if approved is not None else 'BEGIN')
+            task = self._lineage(db, lineage)
+            if task['head'] != contract:
+                raise HistoryError('STALE_CONTRACT')
+            frozen = self._contract_at(db, lineage, contract)
+            policy = self._policy(frozen)
+            last = db.execute('SELECT * FROM runs WHERE lineage=? ORDER BY attempt DESC LIMIT 1',
+                              (lineage,)).fetchone()
+            if (not policy or policy.get('design_recovery') != 1 or policy['version'] != 3
+                    or not last or last['run_id'] != run_id or last['input_digest'] != snapshot
+                    or last['contract_digest'] != contract or last['state'] != 'FINISHED'
+                    or last['stop_reason'] != 'NO_PROGRESS'):
+                raise HistoryError('FEEDBACK_RESUME_INELIGIBLE')
+            result = json.loads(last['result'])
+            decision = result['progress']
+            passed = sorted(r['id'] for r in result['items'] if r['status'] == 'PASS')
+            if (result.get('design_feedback_revision') is not None or result.get('issue')
+                    or result.get('verdict') != 'CHANGES_REQUIRED'
+                    or result.get('snapshot') != snapshot or result.get('observed_after') != snapshot
+                    or not decision.get('design_repair')
+                    or any(r['status'] not in ('PASS', 'FAIL') for r in result['items'])
+                    or set(passed) != set(decision['design_recovery_state']['protected_items'])):
+                raise HistoryError('FEEDBACK_RESUME_INELIGIBLE')
+            previous = db.execute('SELECT result FROM runs WHERE lineage=? AND contract_digest=? AND attempt=?',
+                                  (lineage, contract, last['attempt'] - 1)).fetchone()
+            evidence = guidance.design_repair_evidence(result, json.loads(previous[0]) if previous else None)
+            repair_items = set(decision['design_repair']['items'])
+            if not any(region['item'] in repair_items for region in evidence.get('regions', [])):
+                raise HistoryError('NEW_DESIGN_FEEDBACK_REQUIRED')
+            existing = self._feedback_review(db, contract, run_id)
+            if existing:
+                if (existing['reason'] != reason or existing['evidence_sha256'] != inputs.digest(evidence)
+                        or (approved is not None and approved != existing['review_sha256'])):
+                    raise HistoryError('FEEDBACK_REVIEW_CONFLICT')
+                return {**existing, 'evidence': evidence}
+            table = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='feedback_reviews'").fetchone()
+            if table and db.execute('SELECT 1 FROM feedback_reviews WHERE task=? AND contract=?',
+                                    (lineage, contract)).fetchone():
+                raise HistoryError('FEEDBACK_REVIEW_ALREADY_SPENT')
+            limits = self._resume_limits(db, task, last)
+            record = dict(task=lineage, contract=contract, run_id=run_id, snapshot=snapshot, reason=reason,
+                          evidence_sha256=inputs.digest(evidence), protected_items=passed, attempt=last['attempt'],
+                          stagnant_attempts=decision['stagnant_attempts'], **limits)
+            review = inputs.digest(record)
+            record.update(review_sha256=review, applied=approved is not None)
+            if approved is not None:
+                if approved != review:
+                    raise HistoryError('FEEDBACK_REVIEW_DIGEST_MISMATCH')
+                db.execute("""CREATE TABLE IF NOT EXISTS feedback_reviews (
+                    task TEXT NOT NULL, contract TEXT NOT NULL, run_id TEXT UNIQUE NOT NULL REFERENCES runs,
+                    receipt TEXT NOT NULL, PRIMARY KEY(task,contract),
+                    FOREIGN KEY(task,contract) REFERENCES contracts(lineage,digest)
+                )""")
+                record['reviewed_at'] = _now()
+                db.execute('INSERT INTO feedback_reviews VALUES (?,?,?,?)', (lineage, contract, run_id, _json(record)))
+            return {**record, 'evidence': evidence}
+
+    @staticmethod
     def _budget_revision(db, lineage):
         if db.execute('PRAGMA user_version').fetchone()[0] == _BASE_SCHEMA_VERSION:
             return 0
@@ -525,7 +641,7 @@ class History:
 
     def begin(self, lineage, contract_digest, request_id, input_digest, *, max_revisions=None,
               max_calls=DEFAULT_CALL_BUDGET, max_seconds=DEFAULT_TIME_BUDGET,
-              max_requests=DEFAULT_REQUEST_BUDGET, calls=1, seconds=1):
+              max_requests=DEFAULT_REQUEST_BUDGET, calls=1, seconds=1, recovery_run_id=None):
         """Return (should_dispatch, run). Budgets reserve worst-case checker cost.
 
         A crashed process can leave the first state permanently OUTCOME_UNKNOWN.
@@ -588,6 +704,14 @@ class History:
                     state, _ = self._budget_state(db, task)
                     raise HistoryError(stop, details=self._time_cost(task['max_seconds'], state['used_seconds'], seconds))
                 raise HistoryError(stop)
+            # A recovery is another separately reserved run. Recheck the parent
+            # under the writer lock so a stale status cannot restart an old chain.
+            required_parent = None
+            if (previous and previous['contract_digest'] == contract_digest
+                    and previous['result'] and json.loads(previous['result']).get('snapshot_recovery_allowed') is True):
+                required_parent = previous['run_id']
+            if recovery_run_id != required_parent:
+                raise HistoryError('RECOVERY_PARENT_CHANGED')
             count, used_calls, used_seconds = db.execute('''SELECT count(*),coalesce(sum(calls),0),
                 coalesce(sum(seconds),0) FROM runs WHERE lineage=?''', (lineage,)).fetchone()
             if count > task['max_revisions']:
@@ -648,19 +772,31 @@ class History:
         return prior
 
     def _assess(self, db, row, task, contract, result, uncertain):
-        prior_row = db.execute('''SELECT * FROM runs WHERE lineage=? AND contract_digest=?
-                                  AND attempt<? ORDER BY attempt DESC LIMIT 1''',
-                               (row['lineage'], row['contract_digest'], row['attempt'])).fetchone()
-        prior = self._view(prior_row, task['max_revisions']) if prior_row else None
+        history = db.execute('''SELECT * FROM runs WHERE lineage=? AND contract_digest=?
+                                AND attempt<? ORDER BY attempt DESC''',
+                             (row['lineage'], row['contract_digest'], row['attempt']))
+        prior = None
+        for entry in history:
+            candidate = self._view(entry, task['max_revisions'])
+            if candidate['state'] != 'FINISHED' or candidate['result'] is None:
+                raise HistoryError('OUTCOME_UNKNOWN')
+            if 'snapshot_recovery_allowed' not in candidate['result']:
+                prior = candidate
+                break
+        # A mixed-snapshot observation is neither a comparable predecessor nor
+        # a failure against a retained best. Its reservation still counts.
         if prior is None and contract['repair_policy']['version'] == 3:
             prior = self._resume_prior(db, row['lineage'], row['contract_digest'], task['max_revisions'])
         best = self._incumbent(db, prior, task['max_revisions'])
         expected_ids = {i['id'] for i in contract['checklist']['items']}
-        return progress.assess(self._policy(contract), expected_ids, row, result,
-                               previous=prior, best=best, uncertain=uncertain)
+        policy = self._policy(contract)
+        pages = ({'design:' + case['id']: case['reference'] for case in contract['design_cases']}
+                 if policy.get('design_recovery') == 1 else None)
+        return progress.assess(policy, expected_ids, row, result,
+                               previous=prior, best=best, uncertain=uncertain, design_pages=pages)
 
-    def preview_best(self, run_id, result, uncertain=False, *, include_coverage=False):
-        """Read a consistent checkpoint decision; finish repeats it in its write transaction."""
+    def preview_progress(self, run_id, result, uncertain=False):
+        """Read the current comparison; finish repeats it inside its write transaction."""
         with closing(self._connect()) as db, db:
             db.execute('BEGIN')
             row = self._run(db, run_id)
@@ -668,16 +804,19 @@ class History:
                 raise HistoryError('RUN_ALREADY_RECORDED')
             task = self._lineage(db, row['lineage'])
             if task['head'] != row['contract_digest']:
-                return False
+                return {}, 'STALE'
             contract = self._run_contract(db, row)
             if 'repair_policy' not in contract:
-                return False
-            comparison, reason = self._assess(db, row, task, contract, result, uncertain)
-            coverage = comparison.get('coverage_candidate') or {}
-            return reason is None and (comparison['best_run_id'] == run_id
-                                       or (include_coverage and coverage.get('run_id') == run_id))
+                return {}, None
+            return self._assess(db, row, task, contract, result, uncertain)
 
-    def finish(self, run_id, result, *, failures, uncertain=False):
+    def preview_best(self, run_id, result, uncertain=False, *, include_coverage=False):
+        comparison, reason = self.preview_progress(run_id, result, uncertain)
+        coverage = comparison.get('coverage_candidate') or {}
+        return reason is None and (comparison.get('best_run_id') == run_id
+                                   or (include_coverage and coverage.get('run_id') == run_id))
+
+    def finish(self, run_id, result, *, failures, uncertain=False, settled_target_change=False):
         signatures = {tuple(sig) for sig in failures}
         if any(len(sig) != 3 or not all(isinstance(v,str) and v for v in sig) for sig in signatures):
             raise HistoryError('INVALID_FAILURE_SIGNATURE')
@@ -692,6 +831,18 @@ class History:
                     result = {**result, 'verdict': 'STALE', 'issue': 'CONTRACT_CHANGED'}
                 comparison, reason = self._assess(db, row, task, contract, result, uncertain)
                 result = {**result, 'progress': comparison}
+                if (settled_target_change and reason == 'STALE' and not uncertain
+                        and contract['repair_policy']['version'] == 3
+                        and result.get('issue') == 'TARGET_CHANGED'
+                        and result.get('snapshot') == row['input_digest']
+                        and result.get('observed_after') and result['observed_after'] != row['input_digest']):
+                    last = db.execute('SELECT result FROM runs WHERE lineage=? AND contract_digest=? '
+                                      'AND attempt<? ORDER BY attempt DESC LIMIT 1',
+                                      (row['lineage'], row['contract_digest'], row['attempt'])).fetchone()
+                    first_drift = not last or 'snapshot_recovery_allowed' not in json.loads(last[0])
+                    result['snapshot_recovery_allowed'] = first_drift
+                    if first_drift:
+                        reason = None
             else:
                 # Old contracts retain the rule that was in force when registered.
                 recent = db.execute('SELECT failures FROM runs WHERE lineage=? AND attempt<? ORDER BY attempt DESC LIMIT 2',
@@ -700,7 +851,7 @@ class History:
             if not uncertain and (result.get('issue') == 'CHECKER_REVIEW_REQUIRED' or
                     any('checker_input_digest' in receipt for receipt in result.get('receipts', {}).values())):
                 reason = 'CHECKER_REVIEW_REQUIRED'
-            if signatures and reason is None:
+            if (signatures or result.get('snapshot_recovery_allowed')) and reason is None:
                 used_calls, used_seconds = db.execute('SELECT sum(calls),sum(seconds) FROM runs WHERE lineage=?',
                                                       (row['lineage'],)).fetchone()
                 # A revision re-runs this exact contract's checker plan. Reserve
@@ -727,6 +878,9 @@ class History:
         if not row:
             return None
         reason = row['stop_reason']
+        if (reason == 'NO_PROGRESS' and row['contract_digest'] == head
+                and History._feedback_review(db, head, row['run_id'])):
+            return None
         if reason == 'CHECKER_REVIEW_REQUIRED':
             exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='checker_reviews'").fetchone()
             if exists and db.execute('SELECT 1 FROM checker_reviews WHERE contract=? AND run_id=?',
@@ -766,7 +920,7 @@ class History:
                                    (lineage, task['head'])).fetchone()[0]
             has_policy = 'repair_policy' in json.loads(head_body)
             reason = self._active_stop(db, row, task['head'], has_policy, revision)
-            if row['stop_reason'] == 'TIME_BUDGET' and not reason:
+            if not reason and (row['stop_reason'] == 'TIME_BUDGET' or (same_contract and row['stop_reason'] == 'NO_PROGRESS')):
                 used_calls, used_seconds = db.execute('SELECT sum(calls),sum(seconds) FROM runs WHERE lineage=?',
                                                        (lineage,)).fetchone()
                 calls = row['calls'] if next_calls is None else next_calls

@@ -145,7 +145,11 @@ def settings(path):
     from .adapters import validate_checker
 
     config = load(path)
-    fields(config, ("task", "root", "target", "baseline", "environment", "checkers"), ("repair", "preflight"))
+    fields(config, ("task", "root", "target", "baseline", "environment", "checkers"), ("repair", "preflight", "design", "project_scope"))
+    if config.get("project_scope", "mixed") not in ("ui", "mixed", "api-only"):
+        raise ValueError("project_scope must be ui, mixed or api-only")
+    if "design" in config and config.get("project_scope") == "api-only":
+        raise ValueError("Conflicting design and api-only scopes")
     if "preflight" in config:
         from .preflight import validate_policy
         validate_policy(config["preflight"])
@@ -165,7 +169,7 @@ def settings(path):
     for key, spec in config["checkers"].items():
         word(key)
         fields(spec, ("format", "argv", "version", "target_mode"),
-               ("timeout_seconds", "progress_metrics", "review_files", "layout_diagnostics", "service_binding"))
+               ("timeout_seconds", "progress_metrics", "review_files", "layout_diagnostics", "service_binding", "case_selection"))
         word(spec["version"])
         if "review_files" in spec:
             for file in strings(spec["review_files"]):
@@ -176,6 +180,8 @@ def settings(path):
         if spec["target_mode"] not in ("local-process", "external-service"):
             raise ValueError("unknown target_mode")
         validate_checker(spec)
+        if key == "gargli-design":
+            raise ValueError("gargli-design is reserved for source-based comparisons")
         specs[key] = spec.copy()
     return config, root, specs
 
@@ -283,7 +289,9 @@ def checklist(value):
     ids = set()
     views = {}
     for item in items:
-        fields(item, ("id", "expectation", "basis", "checker", "case", "evidence_requirements"), ("browser",))
+        fields(item, ("id", "expectation", "basis", "checker", "case", "evidence_requirements"), ("browser", "design_region"))
+        if "design_region" in item:
+            word(item["design_region"])
         for name in ("id", "expectation", "basis", "checker", "case"):
             word(item[name])
         strings(item["evidence_requirements"])
@@ -297,3 +305,24 @@ def checklist(value):
         if views.setdefault(case, view) != view:
             raise ValueError("one checker case cannot represent different browser observations")
     return value
+
+
+def tool_error(exc):
+    code = getattr(exc, "code", type(exc).__name__)
+    result = {"error": code, "detail": str(exc), "next_action": "stop"}
+    design_action = str(exc).partition(":")[0]
+    if isinstance(exc, ValueError) and design_action in {
+        "DESIGN_SOURCE_REQUIRED", "DESIGN_REFERENCE_REQUIRED", "DESIGN_COVERAGE_REQUIRED",
+        "DESIGN_SCOPE_REVIEW_REQUIRED", "DESIGN_SCOPED_COMPARISON_REQUIRED", "DESIGN_CHECKER_SPLIT_REQUIRED",
+    }:
+        result.update(error=design_action, next_action={
+            "DESIGN_SOURCE_REQUIRED": "provide_design_sources",
+            "DESIGN_REFERENCE_REQUIRED": "provide_design_sources",
+            "DESIGN_COVERAGE_REQUIRED": "complete_checklist",
+            "DESIGN_SCOPE_REVIEW_REQUIRED": "review_scope",
+            "DESIGN_SCOPED_COMPARISON_REQUIRED": "complete_checklist",
+            "DESIGN_CHECKER_SPLIT_REQUIRED": "complete_checklist",
+        }[design_action])
+    if code == "TIME_BUDGET" and getattr(exc, "details", None):
+        result["time_budget"] = exc.details
+    return result

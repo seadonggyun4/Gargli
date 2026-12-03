@@ -66,6 +66,27 @@ If a command imports helper files, register them in its checker configuration be
 
 **Playwright Test.** Install the project's Node and Playwright dependencies separately. Select `playwright-json` and configure the existing runner with the JSON reporter writing to stdout, for example `["./node_modules/.bin/playwright", "test", "--reporter=json", "--workers=1", "--retries=0"]`. Bind an item to an exact, unique test title. Multiple projects with the same title, flaky or retried tests, and skipped tests do not supply a passing case. Browser tests additionally need the browsers required by the project. Report import from an earlier run is unsupported.
 
+## Recover a moved Node checker
+
+If a local Node checker moves or an update replaces its executable, Gargli can report `CHECKER_CHANGE_REVIEW_REQUIRED` before the next submission. An operator who retains the original executable bytes at another path can restore the existing contract. The last submission, its protected passes, the pending repair and the remaining revisions and time all stay on the same task.
+
+Use the registered absolute Node path and SHA-256, the current contract digest, and the absolute path to the retained executable. Preview the selection first.
+
+```sh
+python -m gargli --config gargli.json relocate-executable \
+  --contract "$contract" --from "$original_node" --to "$retained_node" \
+  --sha256 "$registered_sha256" --reason "Use the retained Node after a runtime update"
+```
+
+Review the checker names and paths in the output. Run the same command with `--apply "$review_sha256"` using the digest from that preview. The selection is immutable for that executable and contract. Choose a persistent location. Reapplying the same reviewed selection is idempotent. Inspect the selection and read the last run before editing.
+
+```sh
+python -m gargli --config gargli.json executable-relocations
+python -m gargli --config gargli.json status "$last_run"
+```
+
+This recovery covers POSIX local `cases-json` checks using a regular native `node` executable. Keep the retained copy in an operator-controlled location outside the product project. Each recovered launch uses a verified private copy of the selected bytes, the original checker arguments and the project working directory. Check the behavior of any dependency that discovers resources relative to `process.execPath`. The executable digest covers the binary itself. Scripts, browser assets and dependencies still rely on their registered inputs and the operator’s environment. MCP and the Stop hook can use an applied selection. The local operator CLI owns its creation.
+
 ## Verify an external deployment
 
 For each independently deployed service, configure a trusted `cases-json` checker. The operator selects its endpoint and transport in the checker’s registered configuration. For example, a deployment pipeline can record the immutable image or release-manifest SHA-256 together with the Gargli inventory digest of the source it built. The running service must expose trustworthy evidence of that mapping. An editable version label or a healthy endpoint cannot establish it.
@@ -318,3 +339,18 @@ To proceed, repeat the arguments and append `--apply "$SUCCESSOR"`, using the ex
 For an isolated copy, copy the target, operator configuration, consistent SQLite history and corresponding checkpoint store together. Use the copy's configuration for `--config`, and supply `--source-config /original/operator/gargli.json` on both calls. The configuration and registered inputs must match the original, except for the reviewed root and byte-identical checker entrypoints in the same relative layout. Preserve the checker's own dependencies, working environment and execution restrictions, including any separately pinned checker runtime. Configure the MCP and Stop hook to use the reviewed Core runtime and copied project. Update the hook's contract pin to the returned successor.
 
 Before the first repair, `gargli_status({})` returns `repair_resume` and guidance for the measured starting snapshot. The agent edits that target before submitting. Under the successor contract a previously measured source snapshot cannot consume another attempt. An amendment does not certify the starting target or grant a new budget.
+
+## Compare a CMS content area
+
+Supply the original design brief once in the trusted project configuration. Gargli compares the retained content in Chromium on each submission and returns scoped visual feedback to the active agent. [Set up the design comparison](design-scope.md)
+
+## Reopen a stopped visual repair with new feedback
+
+An operator can review a finished version 3 design repair that stopped at `NO_PROGRESS` before the new diagnostic was available. The target, contract and protected passes must still match the stored result. Preview the measured evidence and the remaining reservations:
+
+```sh
+gargli --config "$CONFIG" resume-feedback --contract "$CONTRACT" --run-id "$RUN" \
+  --snapshot "$SNAPSHOT" --reason "Review the newly available visual evidence"
+```
+
+Repeat the exact command with `--apply "$REVIEW_SHA256"` from the preview. The grant is available once per contract. Read the original run with `gargli_status` to receive the repair guidance, then submit a changed target through the usual MCP flow. The prior stop remains in the historical receipt. A new run must earn further repairs under the same progress policy. Earlier passes, spent reservations, remaining attempts and acceptance thresholds carry forward.

@@ -8,12 +8,15 @@ from tempfile import NamedTemporaryFile
 from zipfile import ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULES = ("__init__", "__main__", "adapters", "browser", "checkpoints", "codex_hook", "compose", "deployment", "guidance", "history", "inputs",
-           "layout", "mcp", "mcp_tools", "png", "preflight", "progress", "service", "visual")
+MODULES = ("__init__", "__main__", "adapters", "browser", "checkpoints", "codex_hook", "compose", "deployment",
+           "design_axes", "design_browser", "design_controls", "design_inventory", "design_previews", "design_runner", "design_scope", "design_stability", "design_styles", "design_surfaces", "design_toggles", "design_worker", "guidance", "history", "inputs",
+           "layout", "mcp", "mcp_tools", "png", "preflight", "progress", "relocation", "repair_crops", "repair_observation", "repair_priority", "service", "visual")
 SOURCES = {
     "manifest.json": "packaging/desktop/manifest.json",
     "scripts/launcher.py": "packaging/desktop/launcher.py",
     "assets/icon.png": "plugins/gargli/assets/icon.png",
+    "gargli/design_count_probe.js": "gargli/design_count_probe.js",
+    "gargli/design_toggle_probe.js": "gargli/design_toggle_probe.js",
     "gargli/layout_probe.cjs": "gargli/layout_probe.cjs",
     "LICENSE": "LICENSE",
     "NOTICE": "NOTICE",

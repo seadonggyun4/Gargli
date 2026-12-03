@@ -3,7 +3,7 @@ from decimal import Decimal
 from fractions import Fraction
 
 
-def repair_policy(raw=None, *, version=3):
+def repair_policy(raw=None, *, version=3, scoped_design=False):
     """Return the versioned policy stored in a new contract. Budgets include the first run separately."""
     options = {} if raw is None else raw
     if not isinstance(options, dict) or set(options) - {"max_revisions", "patience"}:
@@ -16,7 +16,12 @@ def repair_policy(raw=None, *, version=3):
         raise ValueError("repair.patience must be an integer from 1 to 16")
     if type(version) is not int or version not in (1, 2, 3):
         raise ValueError("unsupported repair policy version")
-    return {"version": version, "max_revisions": revisions, "patience": patience}
+    policy = {"version": version, "max_revisions": revisions, "patience": patience}
+    if scoped_design:
+        if version != 3:
+            raise ValueError("Scoped design recovery requires repair policy version 3")
+        policy["design_recovery"] = 1
+    return policy
 
 
 # These stops apply to the reviewed contract. A reviewed successor does not erase
@@ -216,7 +221,122 @@ def _measured_continuation(candidate, current, previous, best, state, comparable
             "targeted_continuation": state == "mixed" and basis is not None}
 
 
-def assess(policy, expected_ids, candidate, result, *, previous, best, uncertain):
+_DESIGN_PAGE_LIMIT = 2
+_DESIGN_PIXEL_STEP = Fraction(1, 1000)
+
+
+def _design_observations(rows, pages):
+    """Only the built-in scorer can supply these axes for a frozen design case."""
+    observations = {}
+    for key in pages:
+        row = rows.get(key, {})
+        visual = row.get("visual_evidence", {})
+        pixel = row.get("progress_metrics", {}).get("changed_fraction", {})
+        if (row.get("checker") != "gargli-design" or row.get("status") not in ("PASS", "FAIL")
+                or pixel.get("direction") != "minimize" or pixel.get("min_delta") != float(_DESIGN_PIXEL_STEP)
+                or type(pixel.get("value")) not in (float, int) or not 0 <= pixel["value"] <= 1
+                or type(visual.get("geometry_within_tolerance")) is not bool
+                or type(visual.get("controls_match")) is not bool or not visual.get("reference_sha256")):
+            return {}
+        observations[key] = {
+            "pixels": pixel["value"], "geometry": int(not visual["geometry_within_tolerance"]),
+            "controls": int(not visual["controls_match"]), "reference": visual["reference_sha256"],
+        }
+    return observations
+
+
+def _page_movement(before, after):
+    """A pixel movement is material at the scorer's registered min_delta; the other axes are binary."""
+    gain, loss = set(), set()
+    for axis, threshold in (("pixels", _DESIGN_PIXEL_STEP), ("geometry", 1), ("controls", 1)):
+        difference = Fraction(str(before[axis])) - Fraction(str(after[axis]))
+        if difference >= threshold:
+            gain.add(axis)
+        elif difference <= -threshold:
+            loss.add(axis)
+    return gain, loss
+
+
+def _design_continuation(fields, pages, candidate, current, previous, state, comparable):
+    """Allow a bounded, named page repair only alongside independently measured gains."""
+    prior = previous["result"] if previous else {}
+    previous_progress = prior.get("progress", {})
+    ledger = previous_progress.get("design_recovery_state", {})
+    protected = set(ledger.get("protected_items", ()))
+    credited = list(ledger.get("credited_pages", ()))
+    high_water = dict(ledger.get("best_pixels", {}))
+    active = previous_progress.get("design_repair")
+    prior_rows = {i["id"]: i for i in prior.get("items", ())}
+    observed = _design_observations(current, pages) if _fully_observed(current.values()) else {}
+    before = _design_observations(prior_rows, pages)
+    passed = _passed(current.values())
+    losses, gains = {}, set()
+    for key in observed.keys() & before.keys():
+        point, old = observed[key], before[key]
+        better, worse = _page_movement(old, point)
+        if worse and key not in passed:
+            losses[key] = sorted(worse)
+        record = high_water.get(key)
+        if ("pixels" in better and record and record["reference"] == old["reference"] == point["reference"]
+                and "pixels" in _page_movement({**point, "pixels": record["value"]}, point)[0]):
+            gains.add(pages[key])
+    step = _metric_changes(_failure_metrics(prior_rows), current) if observed and before else None
+    recovered = False
+    if active and observed and all(
+            observed[key]["reference"] == baseline["reference"]
+            and not (_page_movement(baseline, observed[key])[1] & set(active["axes"][key]))
+            for key, baseline in active["before"].items()):
+        recovered = True
+        active = None
+
+    if previous and (not observed or not before or not passed >= protected or losses):
+        # Strict-incumbent comparison alone can overlook an intermediate PASS
+        # or a newly failing layout/control axis hidden behind a better pixel score.
+        fields.update(continuation_basis=None, targeted_continuation=False,
+                      coverage_candidate=previous_progress.get("coverage_candidate"),
+                      metric_frontier=previous_progress.get("metric_frontier"))
+
+    known = {previous.get("input_digest") if previous else None, previous_progress.get("best_snapshot"),
+             (previous_progress.get("coverage_candidate") or {}).get("snapshot")}
+    eligible = (comparable and before and observed and passed >= protected and _fully_observed(prior_rows.values())
+                and candidate["input_digest"] not in known and step is not None)
+    if recovered and eligible and not losses and not step[1] and state in ("mixed", "flat", "improved"):
+        fields.update(continuation_basis="regressed_page_restored", targeted_continuation=True)
+    if (state in ("mixed", "improved") and eligible and not active
+            and not fields["continuation_basis"] and len(credited) < _DESIGN_PAGE_LIMIT
+            and losses):
+        loss_pages = {pages[key] for key in losses}
+        if (len(loss_pages) == 1
+                and all(key in losses for key, _ in step[1])
+                and all(before[key]["reference"] == observed[key]["reference"] for key in losses)):
+            page = next(iter(loss_pages))
+            gains.discard(page)
+            # One new PASS plus progress elsewhere, or independent all-time
+            # pixel improvements on at least two other pages. A cycle pays nothing.
+            if page not in credited and gains and (passed > protected or len(gains) >= 2):
+                credited.append(page)
+                active = {"page": page, "items": sorted(losses), "axes": losses,
+                          "before": {key: before[key] for key in losses},
+                          "issued_at_attempt": candidate["attempt"]}
+                fields.update(continuation_basis="repair_regressed_page", targeted_continuation=True)
+    if observed and state != "blocked":
+        # The best recoverable PASS coverage can expand on a run that earns
+        # no retry. Keeping that checkpoint does not change the stop decision.
+        if passed > protected:
+            fields["coverage_candidate"] = {"run_id": candidate["run_id"], "snapshot": candidate["input_digest"],
+                                            "attempt": candidate["attempt"], "passed_items": sorted(passed)}
+        protected |= passed
+        for key, point in observed.items():
+            old = high_water.get(key)
+            if old is None or (point["reference"] == old["reference"] and point["pixels"] < old["value"]):
+                high_water[key] = {"reference": point["reference"], "value": point["pixels"]}
+    fields["design_recovery_state"] = {"protected_items": sorted(protected), "credited_pages": credited,
+                                       "best_pixels": high_water}
+    if active:
+        fields["design_repair"] = active
+
+
+def assess(policy, expected_ids, candidate, result, *, previous, best, uncertain, design_pages=None):
     """Return the progress entry and optional stop. Inputs are from the same write transaction."""
     streak = previous["result"]["progress"]["stagnant_attempts"] if previous else 0
     reason = _blocking_reason(result, expected_ids, uncertain)
@@ -249,13 +369,19 @@ def assess(policy, expected_ids, candidate, result, *, previous, best, uncertain
     credited_mixed = False
     if policy["version"] == 3:
         coverage_fields = _measured_continuation(candidate, current, previous, best, state, comparable)
+        if design_pages and policy.get("design_recovery") == 1:
+            _design_continuation(coverage_fields, design_pages, candidate, current, previous, state, comparable)
         credited_mixed = coverage_fields["targeted_continuation"]
         if state == "improved":
-            promote = coverage_fields["continuation_basis"] is not None
+            promote = coverage_fields["continuation_basis"] not in (None, "repair_regressed_page")
     if reason is None:
         if promote:
             best = candidate
             streak = 0
+        elif credited_mixed and coverage_fields.get("continuation_basis") == "repair_regressed_page":
+            # Admit one targeted remedy. Its next flat measurement consumes
+            # the chance; measured recovery restores the usual patience.
+            streak = policy["patience"] - 1
         elif credited_mixed:
             streak = 0
         else:

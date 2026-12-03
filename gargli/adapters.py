@@ -57,6 +57,9 @@ def _validate_metrics(definitions):
 def validate_checker(spec):
     if not isinstance(spec, dict) or not isinstance(spec.get("format"), str) or not spec["format"]:
         raise ValueError("checker needs a report format")
+    if "case_selection" in spec and (spec["case_selection"] != "requested-v1"
+            or spec["format"] != "cases-json" or spec["target_mode"] != "local-process"):
+        raise ValueError("requested-v1 case selection requires a local cases-json checker")
     if "service_binding" in spec:
         binding = spec["service_binding"]
         if (spec.get("target_mode") != "external-service" or spec["format"] != "cases-json"
@@ -132,10 +135,14 @@ def _stop_group(child):
     return True
 
 
-def _execute(spec, root, buffers, *, phase=None):
+def _execute(spec, root, buffers, *, phase=None, browser_cache=None, requested_cases=None):
     if os.name != "posix":
         return None, "UNSUPPORTED_PLATFORM"
     env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "TMPDIR") if k in os.environ}
+    if requested_cases is not None:
+        env["GARGLI_CASE_IDS"] = json.dumps(requested_cases, ensure_ascii=True, separators=(",", ":"))
+    if browser_cache and os.path.isabs(browser_cache):
+        env["PLAYWRIGHT_BROWSERS_PATH"] = browser_cache
     if phase is not None:
         env["GARGLI_SERVICE_PHASE"] = phase
     is_probe = phase == "identity"
@@ -144,7 +151,7 @@ def _execute(spec, root, buffers, *, phase=None):
     try:
         child = subprocess.Popen(spec["argv"], cwd=root, env=env, start_new_session=True,
                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    except OSError:
+    except (OSError, ValueError):
         return None, "LAUNCH_ERROR"
     try:
         reason = _capture(child, started + timeout, buffers, IDENTITY_OUTPUT_LIMIT if is_probe else OUTPUT_LIMIT)
@@ -423,6 +430,8 @@ def run_checker(spec: dict, cases: list[str], root: Path, *, browser_cases=None,
     service_audit = None
     if spec.get("target_mode") == "external-service":
         exit_code, reason, service_audit = _external_execution(spec, root, service_snapshot, buffers, service_guard)
+    elif spec.get("case_selection") == "requested-v1":
+        exit_code, reason = _execute(spec, root, buffers, requested_cases=cases)
     elif spec["format"] in FORMATS:
         exit_code, reason = _execute(spec, root, buffers)
     else:
@@ -448,6 +457,10 @@ def run_checker(spec: dict, cases: list[str], root: Path, *, browser_cases=None,
         try:
             report = _parse_report(buffers["stdout"])
             requested = set(cases)
+            if spec.get("case_selection") == "requested-v1":
+                reported = [row["id"] for row in _rows(report["cases"])]
+                if set(reported) != requested or len(reported) != len(requested):
+                    raise ValueError("Checker did not honor its requested-v1 case selection")
             if spec["format"] == "cases-json":
                 diagnostics = (layout_budget or layout.Budget()) if spec.get("layout_diagnostics") else None
                 rows = _case_rows(report, spec.get("progress_metrics"), requested, preview_budget, diagnostics,

@@ -83,8 +83,9 @@ def stop_response(event, config_path, contract):
         return _notice("No registered QA items. Review the checklist.")
     if latest:
         status = service.status(run_id)
-        # An unresolved submission or terminal stop stays terminal after file edits.
         cause = status["lineage_stop_reason"] or status["stop_reason"]
+        if status.get("current_issue") == "DESIGN_SOURCE_REQUIRED":
+            return _notice("UI completion requires the original design sources. Report the missing coverage.")
         if cause == "TIME_BUDGET" and status["time_budget"]["required_seconds"] is not None:
             return _time_budget_notice(status["time_budget"])
         if cause or status["state"] != "FINISHED":
@@ -97,14 +98,24 @@ def stop_response(event, config_path, contract):
             return _notice(f"Verified {limit}/{limit} registered QA items on the current snapshot.")
         if status["time_budget"]["shortfall_seconds"]:
             return _time_budget_notice(status["time_budget"])
-        if status["current_issue"] == "TARGET_CHANGED" and status["remaining_revisions"] > 0:
+        recovery = status.get("snapshot_recovery")
+        if (status["next_action"] == "resubmit_stable_snapshot" and status["current_verdict"] == "STALE"
+                and recovery and recovery["run_id"] == run_id):
+            category = "snapshot-recovery"
+            reason = (f"Target files changed during completed run {run_id}. Its scores are stale. "
+                      "Finish pending edits and builds. Continue only if current status still provides "
+                      f"snapshot_recovery for run {run_id} and snapshot {recovery['snapshot']}.")
+        elif (status.get("result") or {}).get("verdict") == "STALE":
+            return _notice("The recorded run is stale and has no current recovery. Report the blocker.")
+        elif status["current_issue"] == "TARGET_CHANGED" and status["remaining_revisions"] > 0:
             category = "submit"
             reason = "The product has changed since the last QA run."
         elif status["next_action"] == "revise" and status["current_verdict"] == "CHANGES_REQUIRED":
             category = "repair"
             passed = sum(row["status"] == "PASS" for row in status["result"]["items"])
             reason = (f"{passed}/{limit} registered QA items passed. Read gargli_status for run_id "
-                      f"{run_id}, then use its repair_guidance locations and protect_items to repair the product.")
+                      f"{run_id}, then address repair_guidance.repair_priority's item and failing axis first "
+                      "when present. Use its measured locations and preserve protect_items and keyboard access.")
         else:
             return _notice("QA cannot continue automatically. Inspect its current status and report the blocker.")
     else:
@@ -123,7 +134,8 @@ def stop_response(event, config_path, contract):
             if resume["next_action"] == "revise":
                 category = "repair"
                 reason = ("This task resumed from a measured QA run. Read gargli_status with no arguments "
-                          "for its repair_guidance, then repair the product before submitting.")
+                          "for its repair_guidance. Address repair_priority's item and failing axis first "
+                          "when present, then repair the product and preserve verified behavior before submitting.")
             elif resume["next_action"] == "submit":
                 category, reason = "submit", "The target has changed since the reviewed repair resumed."
             else:
@@ -138,7 +150,8 @@ def stop_response(event, config_path, contract):
     return {"decision": "block", "reason": (
         f"Gargli: {reason} Read gargli_status with no arguments. Only if it still returns "
         f"contract {contract} and a current snapshot, submit the changed or first snapshot "
-        "through gargli_submit with a fresh request_id. Keep criteria, checker and scope fixed. "
+        "through gargli_submit with a fresh request_id. Finish editing and building before calling it. "
+        "Run it alone and await the receipt before modifying the target. Keep criteria, checker and scope fixed. "
         "Follow next_action; if blocked, report the reason. For an uncertain submission read "
         "its original request_id and stop. Respect user interruptions and tool permissions."
     )}

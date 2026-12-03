@@ -4,7 +4,7 @@ from pathlib import Path
 import sqlite3
 
 from . import compose, deployment
-from .inputs import load
+from .inputs import load, tool_error
 from .preflight import inspect_readiness
 from .service import Service
 
@@ -40,6 +40,20 @@ def main(argv=None):
     resume.add_argument("--reason", required=True)
     resume.add_argument("--source-config", type=Path, help="original frozen configuration when reviewing a relocated copy")
     resume.add_argument("--apply", metavar="REVIEWED_SUCCESSOR_SHA256", help="publish the exact previewed successor")
+    feedback = commands.add_parser("resume-feedback", help="review new measured feedback for a stopped design repair")
+    feedback.add_argument("--contract", required=True)
+    feedback.add_argument("--run-id", required=True)
+    feedback.add_argument("--snapshot", required=True)
+    feedback.add_argument("--reason", required=True)
+    feedback.add_argument("--apply", metavar="REVIEW_SHA256", help="accept only this exact review")
+    commands.add_parser("executable-relocations", help="inspect reviewed checker paths for the current contract")
+    relocate = commands.add_parser("relocate-executable", help="select a byte-identical native Node checker executable")
+    relocate.add_argument("--contract", required=True)
+    relocate.add_argument("--from", dest="original", required=True)
+    relocate.add_argument("--to", dest="replacement", required=True)
+    relocate.add_argument("--sha256", required=True)
+    relocate.add_argument("--reason", required=True)
+    relocate.add_argument("--apply", metavar="REVIEW_SHA256", help="apply this exact operator-reviewed selection")
     submit = commands.add_parser("submit")
     for arg in ("contract", "snapshot", "request"):
         submit.add_argument("--" + arg, required=True)
@@ -71,16 +85,23 @@ def main(argv=None):
             result = inspect_readiness(args.config, state)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0 if result["ready"] else 1
-        if args.action in ("set-time-budget", "resume-progress") and not state.is_file():
+        if args.action in ("set-time-budget", "resume-progress", "resume-feedback", "relocate-executable") and not state.is_file():
             raise ValueError("select an existing registered task history")
-        readonly = args.action in ("snapshot", "status", "recover-best", "time-budget") or (
-            args.action == "resume-progress" and args.apply is None)
+        readonly = args.action in ("snapshot", "status", "recover-best", "time-budget", "executable-relocations") or (
+            args.action in ("resume-progress", "resume-feedback", "relocate-executable") and args.apply is None)
         service = Service(args.config, state, readonly=readonly)
         if args.action in ("register", "revise"):
             result = service.register(load(args.checklist), previous=getattr(args, "previous", None),
                                       reason=getattr(args, "reason", None))
+        elif args.action == "relocate-executable":
+            result = service.relocate_executable(args.contract, args.original, args.replacement, args.sha256,
+                                                 args.reason, approved=args.apply)
+        elif args.action == "executable-relocations":
+            result = service.executable_relocations()
         elif args.action == "submit":
             result = service.submit(args.contract, args.snapshot, args.request)
+        elif args.action == "resume-feedback":
+            result = service.resume_feedback(args.contract, args.run_id, args.snapshot, args.reason, approved=args.apply)
         elif args.action == "resume-progress":
             result = service.resume_progress(args.contract, args.run_id, args.snapshot, args.reason,
                                              source_config=args.source_config, approved=args.apply)
@@ -99,9 +120,7 @@ def main(argv=None):
         else:
             result = service.status(args.run_id or service.history.request_run(service.task, args.request_id))
     except (ValueError, OSError, sqlite3.Error) as exc:
-        error = {"error": getattr(exc, "code", type(exc).__name__), "detail": str(exc), "next_action": "stop"}
-        if error["error"] == "TIME_BUDGET" and getattr(exc, "details", None):
-            error["time_budget"] = exc.details
+        error = tool_error(exc)
         print(json.dumps(error))
         return 2
     print(json.dumps(result, ensure_ascii=False, indent=2))
