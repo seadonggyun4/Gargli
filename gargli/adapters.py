@@ -135,7 +135,7 @@ def _stop_group(child):
     return True
 
 
-def _execute(spec, root, buffers, *, phase=None, browser_cache=None, requested_cases=None):
+def _execute(spec, root, buffers, *, phase=None, browser_cache=None, requested_cases=None, design_request=None):
     if os.name != "posix":
         return None, "UNSUPPORTED_PLATFORM"
     env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "TMPDIR") if k in os.environ}
@@ -143,6 +143,8 @@ def _execute(spec, root, buffers, *, phase=None, browser_cache=None, requested_c
         env["GARGLI_CASE_IDS"] = json.dumps(requested_cases, ensure_ascii=True, separators=(",", ":"))
     if browser_cache and os.path.isabs(browser_cache):
         env["PLAYWRIGHT_BROWSERS_PATH"] = browser_cache
+    if design_request is not None:
+        env["GARGLI_DESIGN_REQUEST"] = str(design_request)
     if phase is not None:
         env["GARGLI_SERVICE_PHASE"] = phase
     is_probe = phase == "identity"
@@ -251,7 +253,7 @@ def _probe_service(spec, root, expected):
     return _identity_observation(value, expected)
 
 
-def _external_execution(spec, root, snapshot, buffers, guard):
+def _external_execution(spec, root, snapshot, buffers, guard, *, design_request=None):
     """A trusted checker observes the actual deployment; expected identity is never sent to it."""
     binding = spec.get("service_binding")
     audit = {"expected": None, "before": None, "after": None}
@@ -265,7 +267,8 @@ def _external_execution(spec, root, snapshot, buffers, guard):
     issue = guard() if guard else None
     if issue:
         return None, issue, audit
-    exit_code, reason = _execute(spec, root, buffers, phase="check")
+    check_env = {"design_request": design_request} if design_request is not None else {}
+    exit_code, reason = _execute(spec, root, buffers, phase="check", **check_env)
     if reason == "EXITED":
         issue = guard() if guard else None
         if issue:
@@ -305,7 +308,8 @@ def _reported_metrics(row, definitions):
     return {"progress_metrics": metrics} if metrics else {}
 
 
-def _case_rows(report, definitions, requested, preview_budget, layout_budget, expected_identity=None, service_issue=None):
+def _case_rows(report, definitions, requested, preview_budget, layout_budget, expected_identity=None, service_issue=None,
+               design_batch=None):
     statuses = {"PASS": ("PASS", "CASE_PASSED"), "FAIL": ("FAIL", "CASE_FAILED"),
                 "SKIP": ("UNVERIFIED", "CASE_SKIPPED"), "UNVERIFIED": ("UNVERIFIED", "CASE_UNVERIFIED"),
                 "NEEDS_JUDGMENT": ("NEEDS_JUDGMENT", "NEEDS_JUDGMENT")}
@@ -335,6 +339,17 @@ def _case_rows(report, definitions, requested, preview_budget, layout_budget, ex
         if unbound:
             yield case, "UNVERIFIED", unbound, (
                 "The response could not be attributed to the submitted deployment."), attribution
+            continue
+        if design_batch is not None and case in design_batch.cases:
+            # The ordinary cases-json PASS/metrics cannot satisfy a reserved design case.
+            try:
+                outcome = design_batch.score(row, preview_budget)
+            except (ValueError, OSError, TypeError, KeyError, IndexError, OverflowError, RecursionError, zlib.error):
+                yield case, "UNVERIFIED", "DESIGN_EXTERNAL_NOT_OBSERVED", (
+                    "Incomplete or invalid deployed Chromium design evidence for this case."), attribution
+            else:
+                extra = {k: v for k, v in outcome.items() if k not in {"status", "code", "observed", "evidence"}}
+                yield case, outcome["status"], outcome["code"], outcome["observed"], {**attribution, **extra}
             continue
         if not isinstance(seen, str) or not seen.strip():
             yield case, "UNVERIFIED", "MISSING_OBSERVATION", "Checker supplied no observation.", attribution
@@ -417,9 +432,13 @@ def _case(status, code, observed, evidence):
 
 
 def run_checker(spec: dict, cases: list[str], root: Path, *, browser_cases=None, browser_hashes=None,
-                preview_budget=None, layout_budget=None, service_snapshot=None, service_guard=None) -> dict:
+                preview_budget=None, layout_budget=None, service_snapshot=None, service_guard=None, design_invocation=None) -> dict:
     """Project selected cases from one invocation, plus its shared execution receipt."""
     validate_checker(spec)
+    if design_invocation is not None and (spec.get("target_mode") != "external-service"
+                                         or not spec.get("service_binding")
+                                         or set(cases) != design_invocation[1].cases.keys()):
+        raise ValueError("The registered external design checker must own the exact generated case set.")
     if preview_budget is None:
         preview_budget = visual.PreviewBudget()
     if not cases or len(set(cases)) != len(cases) or not all(isinstance(c, str) and c for c in cases):
@@ -429,7 +448,9 @@ def run_checker(spec: dict, cases: list[str], root: Path, *, browser_cases=None,
     buffers = {"stdout": bytearray(), "stderr": bytearray()}
     service_audit = None
     if spec.get("target_mode") == "external-service":
-        exit_code, reason, service_audit = _external_execution(spec, root, service_snapshot, buffers, service_guard)
+        request_path = design_invocation[0] if design_invocation is not None else None
+        exit_code, reason, service_audit = _external_execution(spec, root, service_snapshot, buffers, service_guard,
+                                                               design_request=request_path)
     elif spec.get("case_selection") == "requested-v1":
         exit_code, reason = _execute(spec, root, buffers, requested_cases=cases)
     elif spec["format"] in FORMATS:
@@ -464,7 +485,7 @@ def run_checker(spec: dict, cases: list[str], root: Path, *, browser_cases=None,
             if spec["format"] == "cases-json":
                 diagnostics = (layout_budget or layout.Budget()) if spec.get("layout_diagnostics") else None
                 rows = _case_rows(report, spec.get("progress_metrics"), requested, preview_budget, diagnostics,
-                                  expected_identity, service_issue)
+                                  expected_identity, service_issue, design_invocation[1] if design_invocation else None)
             else:
                 bindings = (browser_cases or {}) if spec["format"] == "playwright-browser" else None
                 rows = _playwright_rows(report, requested, bindings, root, browser_hashes, preview_budget)

@@ -63,7 +63,9 @@ class Service:
     def __init__(self, config_path, state_path, *, readonly=False):
         self.path = Path(config_path).absolute()
         self.config, self.root, self.specs = inputs.settings(self.path)
-        if "design" in self.config:
+        design = self.config.get("design")
+        self.external_design_checker = design.get("external_checker") if isinstance(design, dict) else None
+        if "design" in self.config and self.external_design_checker is None:
             self.specs[design_runner.CHECKER] = design_runner.checker_spec()
         state = Path(state_path).absolute()
         self.store = state.with_name(state.name + ".checkpoints")
@@ -103,7 +105,7 @@ class Service:
         }
         if "design" in self.config:
             criteria["design_adapter_version"] = 1
-            criteria["design_runtime"] = design_runner.runtime_identity()
+            criteria["design_runtime"] = design_runner.runtime_identity(external=self.external_design_checker is not None)
         # An older contract could name this format while it was still unsupported.
         # Enabling its execution requires a new registration under explicit review.
         if any(spec["format"] == "playwright-browser" for spec in self.specs.values()):
@@ -169,9 +171,15 @@ class Service:
             else:
                 selections = self.history.executable_relocations(self.task, active_head)
         criteria = self._criteria(checker_digests=reviewed, relocations=selections)
-        if any(item["checker"] == design_runner.CHECKER or item["id"].startswith("design:")
+        if any(item["checker"] in (design_runner.CHECKER, self.external_design_checker) or item["id"].startswith("design:")
                for item in contract["items"]):
             raise ValueError("Design cases are generated from the original design sources")
+        if self.external_design_checker:
+            # An alias for the same process could score the same deployed observation twice
+            # under another item ID, or execute it before the identity probes.
+            argv = self.specs[self.external_design_checker]["argv"]
+            if any(self.specs.get(item["checker"], {}).get("argv") == argv for item in contract["items"]):
+                raise ValueError("The external design command is reserved for generated design cases")
         frozen = {"checklist": contract, "criteria": criteria}
         if "design" in self.config:
             with tempfile.TemporaryDirectory(prefix="gargli-design-scope-") as stage:
@@ -186,7 +194,7 @@ class Service:
                     suppressed.append({"id": item["id"], "reason": exclusion})
                 else:
                     accepted.append(item)
-            design_scope.check_dispatch(contract["items"], accepted, scope, self.specs)
+            design_scope.check_dispatch(contract["items"], accepted + scope["items"], scope, self.specs)
             contract = inputs.checklist({**contract, "items": accepted + scope["items"]})
             frozen["checklist"] = contract
             frozen["design_cases"] = scope["cases"]
@@ -195,6 +203,8 @@ class Service:
                 key: scope[key] for key in ("request_sha256", "manifest_sha256", "excluded",
                                             "unmatched_exclusions", "excluded_cases")
             }
+            if self.external_design_checker:
+                frozen["design_scope"]["external_checker"] = self.external_design_checker
             frozen["design_scope"].update(required_items=[item["id"] for item in scope["items"]],
                                           suppressed_items=suppressed)
             if criteria != self._criteria(relocations=selections):
@@ -482,6 +492,7 @@ class Service:
                 change = issue or "TARGET_CHANGED"
                 break
             binary = frozen["criteria"]["programs"][key][0]
+            external_design_checker = frozen.get("design_scope", {}).get("external_checker")
             if key == design_runner.CHECKER and "design_cases" in frozen:
                 reports[key] = design_runner.run(self.root, self.config, spec, frozen["design_cases"],
                                                  frozen["criteria"]["baseline"], target, preview_packets=design_packets)
@@ -489,15 +500,34 @@ class Service:
                 record = executions.get(key)
                 try:
                     with (relocation.staged(record, self.root) if record else nullcontext(binary)) as executable:
-                        reports[key] = run_checker({**spec, "argv": [executable, *spec["argv"][1:]]},
-                                                   list(selected), self.root, preview_budget=preview_budget,
-                                                   layout_budget=layout_budget, **options)
+                        selected_spec = {**spec, "argv": [executable, *spec["argv"][1:]]}
+                        if key == external_design_checker:
+                            from . import design_external
+                            try:
+                                with design_external.invocation(self.root, self.config["baseline"],
+                                        frozen["criteria"]["baseline"], frozen["design_cases"]) as invocation:
+                                    reports[key] = run_checker(selected_spec, list(selected), self.root,
+                                        preview_budget=preview_budget, layout_budget=layout_budget,
+                                        design_invocation=invocation, **options)
+                            except design_external.ReferenceUnavailable:
+                                reason = "DESIGN_EXTERNAL_NOT_OBSERVED"
+                                receipt = reports.get(key, {}).get("receipt", {"reason": reason, "outcome_unknown": False})
+                                reports[key] = {
+                                    "cases": {k: {"status": "UNVERIFIED", "code": reason, "evidence": "",
+                                                  "observed": "The staged design source could not be verified."}
+                                              for k in selected},
+                                    "receipt": {**receipt, "design_source_issue": reason},
+                                }
+                        else:
+                            reports[key] = run_checker(selected_spec, list(selected), self.root,
+                                                       preview_budget=preview_budget, layout_budget=layout_budget, **options)
                 except relocation.RelocationError as exc:
                     change = exc.issue
                     break
                 if record:
                     reports[key]["receipt"]["executable_relocation"] = relocation.receipt(record)
-                design_scope.guard_observations(reports[key]["cases"], frozen.get("design_excluded_aliases", {}))
+                if key != external_design_checker:
+                    design_scope.guard_observations(reports[key]["cases"], frozen.get("design_excluded_aliases", {}))
             if any(case["code"] in CHECKER_FAULT_CODES for case in reports[key]["cases"].values()):
                 reports[key]["receipt"]["checker_input_digest"] = checker_digest[key]
                 reports[key]["receipt"]["checker_review_files"] = sorted(spec.get("review_files", ()))
@@ -550,7 +580,8 @@ class Service:
                                for k, v in reports.items()}}
         if "design_scope" in frozen:
             result["design_scope"] = frozen["design_scope"]
-            result["design_observation_scope"] = "local-build"
+            result["design_observation_scope"] = ("external-service" if frozen["design_scope"].get("external_checker")
+                                                  else "local-build")
             # This submission already benefits from retained design-repair diagnostics.
             result["design_feedback_revision"] = 1
         if any("service_binding" in report["receipt"] for report in reports.values()):
@@ -596,7 +627,8 @@ class Service:
         """Replay one local failed region for repair feedback after the score is final."""
         result = run.get("result") or {}
         if (run["state"] != "FINISHED" or result.get("verdict") != "CHANGES_REQUIRED"
-                or result.get("issue") or not frozen.get("design_cases")):
+                or result.get("issue") or not frozen.get("design_cases")
+                or "external_checker" in frozen.get("design_scope", {})):
             return
         try:
             guide = self._repair_guidance(view({**run, "stop_reason": None}, None))

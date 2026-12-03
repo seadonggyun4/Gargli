@@ -183,6 +183,14 @@ def settings(path):
         if key == "gargli-design":
             raise ValueError("gargli-design is reserved for source-based comparisons")
         specs[key] = spec.copy()
+    design = config.get("design")
+    if isinstance(design, dict) and "external_checker" in design:
+        checker = word(design["external_checker"])
+        spec = specs.get(checker, {})
+        if (spec.get("target_mode") != "external-service" or spec.get("format") != "cases-json"
+                or spec.get("service_binding", {}).get("environment") != config["environment"]):
+            raise ValueError("design.external_checker requires a configured cases-json external-service "
+                             "checker with a service_binding for this environment")
     return config, root, specs
 
 

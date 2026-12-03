@@ -230,11 +230,12 @@ def compile_scope(root, config):
         raise ValueError("DESIGN_SOURCE_REQUIRED: expected a design configuration object")
     discover = "reference_root" in definition or "target_root" in definition
     if discover:
-        inputs.fields(definition, ("request", "reference_root", "target_root"))
+        inputs.fields(definition, ("request", "reference_root", "target_root"), ("external_checker",))
         _path(definition["reference_root"], baseline, target, "reference_root")
         _path(definition["target_root"], target, baseline, "target_root")
     else:
-        inputs.fields(definition, ("request", "manifest"))
+        inputs.fields(definition, ("request", "manifest"), ("external_checker",))
+    checker = definition.get("external_checker", _RESERVED)
     request_file = _path(definition["request"], baseline, target, "request")
     prompt_bytes = _source(root, request_file, _MAX_PROMPT_BYTES)
     prompt = prompt_bytes.decode("utf-8-sig")
@@ -259,7 +260,7 @@ def compile_scope(root, config):
     for binding in bindings:
         inputs.fields(binding, ("checker", "case", "region"))
         pair = inputs.word(binding["checker"]), inputs.word(binding["case"])
-        if pair in bound or pair[0] == _RESERVED or _identifier(binding["region"]) not in regions:
+        if pair in bound or pair[0] in (_RESERVED, checker) or _identifier(binding["region"]) not in regions:
             raise ValueError("invalid or duplicate design checker binding")
         bound.add(pair)
     raw = manifest["cases"]
@@ -334,7 +335,7 @@ def compile_scope(root, config):
             scoped_masks = masks + [{"reference_selector": selector, "target_selector": selector}
                                     for selector in linked_pages.get(reference, ())]
         cases.append({**case, "excluded_regions": scoped_masks})
-        items.append({"id": "design:" + key, "checker": _RESERVED, "case": key,
+        items.append({"id": "design:" + key, "checker": checker, "case": key,
                       "basis": f"{reference} · {case['reference_selector']}",
                       "expectation": (f"{label} · {case.get('screen', key)} / {case.get('state', 'default')} "
                                       f"({viewport['width']}×{viewport['height']}): match the scoped design."),

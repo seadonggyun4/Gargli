@@ -56,6 +56,56 @@ Map every HTML route in the selected prototype and include each required role, v
 
 Use separate trusted commands when only some regions of a functional suite are in scope. A local `cases-json` checker can instead declare `"case_selection":"requested-v1"`, read the JSON string array in `GARGLI_CASE_IDS`, execute only those cases, and report exactly their IDs. A checker that runs its entire suite and filters its output cannot satisfy this execution contract.
 
+## Check the same design on a deployment
+
+Select one dedicated checker in the **operator's deployment configuration**. Keep the original brief, manifest, case IDs, viewports, CMS exclusions and tolerances. A local contract can continue to render the local build. Its deployment counterpart assigns each generated `design:<id>` to the selected checker exactly once. Functional checks may use their existing checkers.
+
+```json
+{
+  "environment": "dev",
+  "design": {
+    "request": "brief.txt",
+    "manifest": "design.json",
+    "external_checker": "deployed-layout"
+  },
+  "checkers": {
+    "deployed-layout": {
+      "format": "cases-json",
+      "target_mode": "external-service",
+      "argv": ["/path/to/qa-python", "checks/deployed_layout.py"],
+      "version": "1",
+      "timeout_seconds": 300,
+      "service_binding": {
+        "service": "equipment-ui",
+        "environment": "dev",
+        "deployment": "<64 lowercase hex digits from the deployment record>",
+        "probe_timeout_seconds": 5
+      }
+    }
+  }
+}
+```
+
+Merge this example into the reviewed config and set its real deployment digest. For per-container attribution, include the existing Compose `deployment_kind` and `instance` from the [build and running-container binding](compose.md). The checker code, role-to-route map and reference assets belong in the reviewed baseline. Keep credentials in the operator's private authentication mechanism. The submitted checklist supplies ordinary functional items. Gargli generates the design rows.
+
+**Checker interface.** In the `identity` phase, return the service identity observed at the deployment. In the `check` phase, read the JSON file named by `GARGLI_DESIGN_REQUEST`. For each case use a fresh, authenticated Chromium context at its frozen viewport, device scale factor 1, light color scheme, reduced motion and blocked service workers. Open its reviewed route and state. Return the real network response(s) to the helper. It will exercise the design actions and measure the visible product region.
+
+```python
+from gargli.design_live import capture_case
+
+row = capture_case(request, case["id"], page,
+                   open_case=open_reviewed_route,
+                   identity_from_response=read_verified_response_identity)
+```
+
+The two callbacks are project code. The first receives the page and frozen case. The second takes a Chromium response and verifies the release that actually served those bytes. Cover the document and its measured dependencies, including styles, scripts and business API responses. A real CMS session can open the module through its menu while the comparison still measures only the approved content. Use dedicated synthetic accounts and data when the frozen actions interact with the product. Enable `probe_toggles=True` only for reviewed live interactions. Isolate a missing route, role or attribution as an `UNVERIFIED` row for that case so independent cases can finish. Emit the resulting rows as `{"cases": [...]}`. The [loopback Chromium checker and its tests](../tests/test_gargli_external_design.py) provide an executable example with synthetic attribution.
+
+Core checks the before/after probes, per-response evidence and frozen case, then scores the captured pixels, geometry and controls with the same comparator used locally. A missing capture or a changed deployment prevents a pass. A borderline result that requires a second stability capture remains unverified when an independent live repeat is unavailable. The report stores bounded evidence and URL digests on the QA workstation. Treat run exports and comparison previews as private product data.
+
+To change an existing deployment contract, review the new config with `revise CHECKLIST --previous DIGEST --reason TEXT`, then use `preflight`, `snapshot`, and the ordinary submit/status flow. Confirm that the generated design-ID list matches the local list and that each ID belongs to just the deployment checker. The existing history and accounting remain in force. [External deployment protocol](qa.md#verify-an-external-deployment)
+
+The live helper supports a single document and finite, attributable HTTP(S) responses. Nested frames, WebSockets and event streams need a dedicated observation contract. A shared hosting shell or independently served asset whose provenance the checker cannot establish leaves the affected case unverified.
+
 ## Read a result
 
 Registration reports the required design IDs, explicitly excluded regions and suppressed checks. Preflight, submission and the Stop hook all use the resulting list. The browser measures the retained rendering, geometry, visible controls and their states. The default pixel threshold is zero and the default geometry tolerance is one CSS pixel. A reviewed case can select `max_changed_fraction` and `geometry_tolerance_px` appropriate to its design. Measurements and bounded thumbnails locate discrepancies for repair. For unambiguous visible landmarks the response also gives measured reference and current CSS values, such as heading size, colour, padding or bounds. An inaccessible reference or an unavailable dependency remains unverified. When the reference renders but the product throws an uncaught script error and the required UI is missing, Gargli reports a product rendering failure with the observed error class. A marginal pixel mismatch with matching geometry and controls is measured again against the same threshold. If the discrepancy cannot be reproduced, the observation remains unverified. A reproduced body mismatch blocks the overall pass even when every functional case passes.

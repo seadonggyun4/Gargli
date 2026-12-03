@@ -116,6 +116,8 @@ An example checker entry follows. Substitute the actual deployment digest and in
 
 The [loopback regression fixture](../tests/test_gargli_external_service.py) includes a checker that reads identity from response metadata and covers mixed case outcomes. The same CLI and MCP submission entry points apply.
 
+For required visual cases, select a dedicated external checker on the existing design definition. Gargli then measures the deployed Chromium page under the original generated IDs and tolerances. [Check the same design on a deployment](design-scope.md#check-the-same-design-on-a-deployment)
+
 ### Record the source used by a deployment
 
 In the build job, freeze the checkout and capture the exact product paths selected by the QA configuration **before** running the build. The target inventory covers relative paths, ordinary file modes and file contents. Include the inputs the build actually consumes. Keep generated artifacts and evidence outside the target and baseline. The build job must use the captured checkout throughout the build.

@@ -44,6 +44,8 @@ For a screen check, include the optional `browser` descriptor on the relevant ch
 
 A configured external-service checker uses the same three tools. The operator selects the service and deployment digest; submit checks identity before and after the inspection and verifies each returned case. For results marked `service_observation_scope: during_run_only`, report the recorded deployment and inspection time. Status and duplicate requests read that run without probing the endpoint. Operators can save a recorded run locally with [export-run](qa.md#keep-the-records-on-the-qa-workstation). [External deployment contract](qa.md#verify-an-external-deployment)
 
+With `design.external_checker`, registration generates the same required design IDs for the deployment. Submit the original functional checklist and read the measured outcomes on those IDs. A missing observation on a required screen blocks overall completion. [Chromium checker interface](design-scope.md#check-the-same-design-on-a-deployment)
+
 Call `gargli_status` with `{"preflight": true}` before a formal submission to inspect the operator's reviewed prerequisites and the next reservation. The server reads its selected configuration and local evidence. The model supplies no paths or credentials. This query is exclusive with `run_id` and `request_id`. Readiness does not produce a QA verdict. [Preflight policy and evidence](qa.md#inspect-readiness-before-submission)
 
 ## Read a repair response

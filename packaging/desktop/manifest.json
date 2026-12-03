@@ -2,7 +2,7 @@
   "manifest_version": "0.4",
   "name": "gargli",
   "display_name": "Gargli",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "description": "Check a project's submitted work against a checklist using its existing tests.",
   "author": { "name": "Donggyun Seo" },
   "homepage": "https://github.com/seadonggyun4/Gargli",

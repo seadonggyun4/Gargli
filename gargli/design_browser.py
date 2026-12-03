@@ -173,6 +173,7 @@ class _Observation:
     tables: list | None = None
     action_effects: list = field(default_factory=list)
     toggle_scene: tuple | None = None
+    png_bytes: bytes | None = None
 
 
 def _scope_locator(page, selector):
@@ -181,7 +182,7 @@ def _scope_locator(page, selector):
     return page.locator("css=" + selector)
 
 
-def _visible(page, selector, side, excluded, assets, description):
+def _visible(page, selector, side, excluded, assets, description, origin=ORIGIN):
     from playwright.sync_api import TimeoutError
     candidates = _scope_locator(page, selector)
     # Print templates and responsive variants often keep non-rendered copies.
@@ -193,8 +194,8 @@ def _visible(page, selector, side, excluded, assets, description):
     except TimeoutError:
         pass
     if (assets.issue or page.evaluate("() => Boolean(window.__gargliBlocked)")
-            or page.url.split("/", 3)[:3] != ORIGIN.split("/")):
-        raise DesignObservationError(f"{side}: a local resource or page was unavailable.")
+            or page.url.split("/", 3)[:3] != origin.split("/")):
+        raise DesignObservationError(f"{side}: a required resource or page was unavailable.")
     count = locator.count()
     if count > 1:
         raise DesignObservationError(f"{side}: ambiguous selector for {description}.")
@@ -233,10 +234,109 @@ def _has_content(region):
     }""")
 
 
-def _observe(browser, root, case, side, selected, exclusions, *, route_pairs=(), expected_content=False, retained_contexts=None):
+def _measure_page(page, assets, case, side, exclusions, pairs, *, expected_content,
+                  keep_scene, keep_png=False, origin_url=ORIGIN):
+    """Measure the same retained region, actions and pixels on either rendering path."""
+    key = side + "_selector"
+    effects = []
+    masked = False
+    excluded = [region[key] for region in exclusions if region.get(key)]
+    if excluded:
+        # Validate each selector before combining it and applying it across
+        # navigations. CSS insertion follows document creation for each action.
+        for selector in excluded:
+            _scope_locator(page, selector).count()
+    actions = case.get("actions", [])
+    for action in [*actions, None]:
+        if excluded:
+            applied = page.evaluate("""selectors => {
+              let count = 0;
+              for (const selector of selectors)
+                for (const node of document.querySelectorAll(selector)) {
+                  node.style.setProperty('display', 'none', 'important');
+                  count++;
+                }
+              return count;
+            }""", excluded)
+            masked = masked or bool(applied)
+        if action is None:
+            break
+        selector = action[key]
+        control = _visible(page, selector, side, excluded, assets, "interaction", origin_url)
+        previous_url = page.url
+        if action["kind"] == "fill":
+            control.fill(action["value"])
+        else:
+            getattr(control, action["kind"])()
+        effects.append(design_controls.action_effect(page, selector, action["kind"],
+                                                    previous_url, pairs))
+    region = _visible(page, case[key], side, excluded, assets, "region", origin_url)
+    # Preserve document-relative coordinates even when screenshot automation
+    # later scrolls to the element. Paint only the selected region.
+    page.evaluate("() => document.fonts.ready")
+    box = region.evaluate("""e => {
+      const b = e.getBoundingClientRect();
+      return {x:b.x+scrollX,y:b.y+scrollY,width:b.width,height:b.height};
+    }""")
+    whole_page = region.evaluate("e => e === document.body || e === document.documentElement")
+    extent = region.evaluate("""e => {
+      if (e === document.body || e === document.documentElement) e = document.documentElement;
+      return {scrollWidth:e.scrollWidth,scrollHeight:e.scrollHeight};
+    }""")
+    content_observed = _has_content(region)
+    if assets.page_error and expected_content and not content_observed and not assets.issue:
+        if not page.evaluate("() => Boolean(window.__gargliBlocked)"):
+            raise _TargetRenderFailed(f"Product raised {assets.page_error} and the required "
+                                      f"{case[key]!r} region is empty. Check product initialization.")
+    width, height = math.ceil(box["width"]), math.ceil(box["height"])
+    if whole_page:
+        width, height = extent["scrollWidth"], extent["scrollHeight"]
+    if min(width, height) <= 0 or max(width, height) > 8192 or width * height > MAX_PIXELS:
+        raise DesignObservationError(f"{side}: retained region exceeds the design observation bounds.")
+    # When CMS supplies the shell, a retained content area can move in the
+    # host document. Its children must still keep their positions *within*
+    # that area. An unrelated missing selector confers no offset exception.
+    origin = region.evaluate("""e => {
+      const main = e.closest('main, [role="main"]');
+      if (!main) return {x:0,y:0};
+      const b = main.getBoundingClientRect();
+      return {x:b.x+scrollX,y:b.y+scrollY};
+    }""")
+    controls, control_boxes = design_controls.capture(page, region, MAX_CONTROLS, pairs)
+    mask_style = "\n".join(f":is({s}) {{display:none!important}}" for s in excluded)
+    options = dict(animations="disabled", caret="hide", scale="css", style=mask_style or None)
+    if whole_page:
+        data = page.screenshot(full_page=True, **options)
+    else:
+        data = region.screenshot(**options)
+    if len(data) > MAX_ASSET or len(data) < 24:
+        raise DesignObservationError(f"{side}: captured region exceeds the screenshot limit.")
+    w, h = struct.unpack_from(">II", data, 16)
+    if w*h > MAX_PIXELS or abs(w-width) > 1 or abs(h-height) > 1:
+        raise DesignObservationError(f"{side}: region moved or resized during capture.")
+    if assets.issue or page.evaluate("() => Boolean(window.__gargliBlocked)"):
+        raise DesignObservationError(f"{side}: local rendering has a missing or blocked resource.")
+    if assets.page_error:
+        raise DesignObservationError(f"{side}: uncaught script error; its effect on the retained UI is unverified.")
+    scene = None
+    if keep_scene:
+        initial_url = page.url
+        forbidden = []
+        page.on('download', lambda _: forbidden.append('download'))
+        page.context.on('page', lambda _: forbidden.append('popup'))
+        page.on('dialog', lambda dialog: (forbidden.append('dialog'), dialog.dismiss()))
+        def clean():
+            return (page.url == initial_url and not forbidden and not assets.issue and not assets.page_error
+                    and not page.evaluate('() => Boolean(window.__gargliBlocked)'))
+        scene = (region, case[key], clean)
+    return _Observation(box, png.parse(data, {"width": w, "height": h}), controls, origin, extent, masked,
+                        design_styles.collect(region), content_observed, control_boxes,
+                        design_axes.collect_tables(region), effects, scene, data if keep_png else None)
+
+
+def _observe(browser, root, case, side, selected, exclusions, *, route_pairs=(), expected_content=False, retained_contexts=None, keep_png=False):
     from playwright.sync_api import Error
     entry = case[side]
-    key = side + "_selector"
     assets = _Assets(root, entry, selected)
     # Translate reviewed route aliases to a shared reference identity on each side.
     destinations = {}
@@ -247,7 +347,6 @@ def _observe(browser, root, case, side, selected, exclusions, *, route_pairs=(),
             destinations.setdefault(url, set()).add(ref_entry)
     pairs = {url: next(iter(paths)) for url, paths in destinations.items() if len(paths) == 1}
     pairs[assets.entry_url] = case["reference"]
-    effects = []
     context = browser.new_context(viewport=case["viewport"], device_scale_factor=1,
                                   reduced_motion="reduce", color_scheme="light",
                                   service_workers="block", accept_downloads=False, timezone_id="UTC")
@@ -259,101 +358,11 @@ def _observe(browser, root, case, side, selected, exclusions, *, route_pairs=(),
             ws.close()
         context.route_web_socket("**/*", block_socket)
         context.add_init_script("addEventListener('securitypolicyviolation',()=>window.__gargliBlocked=true)")
-        masked = False
         page = context.new_page()
         page.on("pageerror", assets.record_page_error)
         page.goto(assets.entry_url, wait_until="load")
-        excluded = [region[key] for region in exclusions if region.get(key)]
-        if excluded:
-            # Validate each selector before combining it and applying it across
-            # navigations. CSS insertion follows document creation for each action.
-            for selector in excluded:
-                _scope_locator(page, selector).count()
-        actions = case.get("actions", [])
-        for action in [*actions, None]:
-            if excluded:
-                applied = page.evaluate("""selectors => {
-                  let count = 0;
-                  for (const selector of selectors)
-                    for (const node of document.querySelectorAll(selector)) {
-                      node.style.setProperty('display', 'none', 'important');
-                      count++;
-                    }
-                  return count;
-                }""", excluded)
-                masked = masked or bool(applied)
-            if action is None:
-                break
-            selector = action[key]
-            control = _visible(page, selector, side, excluded, assets, "interaction")
-            previous_url = page.url
-            if action["kind"] == "fill":
-                control.fill(action["value"])
-            else:
-                getattr(control, action["kind"])()
-            effects.append(design_controls.action_effect(page, selector, action["kind"],
-                                                        previous_url, pairs))
-        region = _visible(page, case[key], side, excluded, assets, "region")
-        # Preserve document-relative coordinates even when screenshot automation
-        # later scrolls to the element. Paint only the selected region.
-        page.evaluate("() => document.fonts.ready")
-        box = region.evaluate("""e => {
-          const b = e.getBoundingClientRect();
-          return {x:b.x+scrollX,y:b.y+scrollY,width:b.width,height:b.height};
-        }""")
-        whole_page = region.evaluate("e => e === document.body || e === document.documentElement")
-        extent = region.evaluate("""e => {
-          if (e === document.body || e === document.documentElement) e = document.documentElement;
-          return {scrollWidth:e.scrollWidth,scrollHeight:e.scrollHeight};
-        }""")
-        content_observed = _has_content(region)
-        if assets.page_error and expected_content and not content_observed and not assets.issue:
-            if not page.evaluate("() => Boolean(window.__gargliBlocked)"):
-                raise _TargetRenderFailed(f"Product raised {assets.page_error} and the required "
-                                          f"{case[key]!r} region is empty. Check product initialization.")
-        width, height = math.ceil(box["width"]), math.ceil(box["height"])
-        if whole_page:
-            width, height = extent["scrollWidth"], extent["scrollHeight"]
-        if min(width, height) <= 0 or max(width, height) > 8192 or width * height > MAX_PIXELS:
-            raise DesignObservationError(f"{side}: retained region exceeds the design observation bounds.")
-        # When CMS supplies the shell, a retained content area can move in the
-        # host document. Its children must still keep their positions *within*
-        # that area. An unrelated missing selector confers no offset exception.
-        origin = region.evaluate("""e => {
-          const main = e.closest('main, [role="main"]');
-          if (!main) return {x:0,y:0};
-          const b = main.getBoundingClientRect();
-          return {x:b.x+scrollX,y:b.y+scrollY};
-        }""")
-        controls, control_boxes = design_controls.capture(page, region, MAX_CONTROLS, pairs)
-        mask_style = "\n".join(f":is({s}) {{display:none!important}}" for s in excluded)
-        options = dict(animations="disabled", caret="hide", scale="css", style=mask_style or None)
-        if whole_page:
-            data = page.screenshot(full_page=True, **options)
-        else:
-            data = region.screenshot(**options)
-        if len(data) > MAX_ASSET or len(data) < 24:
-            raise DesignObservationError(f"{side}: captured region exceeds the screenshot limit.")
-        w, h = struct.unpack_from(">II", data, 16)
-        if w*h > MAX_PIXELS or abs(w-width) > 1 or abs(h-height) > 1:
-            raise DesignObservationError(f"{side}: region moved or resized during capture.")
-        if assets.issue or page.evaluate("() => Boolean(window.__gargliBlocked)"):
-            raise DesignObservationError(f"{side}: local rendering has a missing or blocked resource.")
-        if assets.page_error:
-            raise DesignObservationError(f"{side}: uncaught script error; its effect on the retained UI is unverified.")
-        scene = None
-        if retained_contexts is not None:
-            initial_url = page.url
-            forbidden = []
-            page.on('download', lambda _: forbidden.append('download'))
-            context.on('page', lambda _: forbidden.append('popup'))
-            page.on('dialog', lambda dialog: (forbidden.append('dialog'), dialog.dismiss()))
-            def clean():
-                return (page.url == initial_url and not forbidden and not assets.issue and not assets.page_error
-                        and not page.evaluate('() => Boolean(window.__gargliBlocked)'))
-            scene = (region, case[key], clean)
-        return _Observation(box, png.parse(data, {"width": w, "height": h}), controls, origin, extent, masked,
-                            design_styles.collect(region), content_observed, control_boxes, design_axes.collect_tables(region), effects, scene)
+        return _measure_page(page, assets, case, side, exclusions, pairs, expected_content=expected_content,
+                             keep_scene=retained_contexts is not None, keep_png=keep_png)
     except Error as exc:
         raise DesignObservationError(f"{side}: could not render the selected local state or compare its region.") from exc
     finally:

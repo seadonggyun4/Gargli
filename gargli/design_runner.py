@@ -13,11 +13,13 @@ from . import adapters, design_previews, inputs
 CHECKER = "gargli-design"
 
 
-def runtime_identity():
+def runtime_identity(*, external=False):
     """Bind a design contract to the measuring code and browser driver it reviewed."""
     package = Path(__file__).parent
     modules = ("design_axes", "design_browser", "design_controls", "design_inventory", "design_scope", "design_stability", "design_styles", "design_surfaces", "design_toggles",
                "design_previews", "design_runner", "design_worker", "png", "visual")
+    if external:
+        modules += ("adapters", "design_live", "design_external")
     files = {name: hashlib.sha256((package / (name + ".py")).read_bytes()).hexdigest()
              for name in modules}
     for probe in ("design_toggle_probe.js", "design_count_probe.js"):
