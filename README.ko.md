@@ -13,7 +13,11 @@
   <a href="README.md"><img src="https://img.shields.io/badge/docs-English-blue" alt="English documentation"></a>
 </p>
 
-**Your little QA gargoyle.** 가글리는 브라우저 검사와 프로젝트의 기존 테스트를 이용해 요청한 내용이 실제로 구현됐는지 확인합니다. 체크리스트 항목마다 기대한 동작과 관찰한 결과를 돌려줍니다.
+**Gargli는 AI 코딩 에이전트의 QA 엔진입니다.**
+
+Codex나 Claude가 만든 화면과 동작을 시안·기획과 대조합니다. 어디가 어떻게 다른지 에이전트에 보여주고, 에이전트가 수정하면 같은 기준으로 다시 검수합니다.
+
+*Your little QA gargoyle.*
 
 ## QA 우선순위
 

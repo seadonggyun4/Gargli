@@ -13,7 +13,11 @@
   <a href="README.ko.md"><img src="https://img.shields.io/badge/docs-%ED%95%9C%EA%B5%AD%EC%96%B4-blue" alt="한국어 문서"></a>
 </p>
 
-**Your little QA gargoyle.** Gargli uses browser checks and the project's existing tests to compare what was built with what was requested. Each checklist item reports the expected behavior and the observed result.
+**Gargli is a QA engine for AI coding agents.**
+
+Gargli checks the screens and behavior Codex or Claude builds against the design and product brief. It shows the agent where the implementation differs, then checks the fix against the same criteria.
+
+*Your little QA gargoyle.*
 
 ## QA priorities
 
