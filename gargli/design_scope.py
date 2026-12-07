@@ -17,6 +17,10 @@ _SHELL_ALIASES = (
     ("right-menu", "right menu", "right-hand menu", "우측 메뉴", "오른쪽 메뉴"),
 )
 _RESERVED = "gargli-design"
+_NAVIGATION_KEYS = frozenset({
+    "Tab", "Shift+Tab", "Enter", "Space", "Escape", "ArrowUp", "ArrowDown",
+    "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown",
+})
 _MAX_PROMPT_BYTES = 32 * 1024
 _MAX_MANIFEST_BYTES = 256 * 1024
 _ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}\Z")
@@ -258,6 +262,67 @@ def _regions(raw, *, discovered):
     return result
 
 
+def _requirement_rows(requirements, checker, manifest_cases, cases, items, all_ids):
+    """Group only explicitly mapped, retained observations; keep every other row mandatory."""
+    if not isinstance(requirements, list) or not 1 <= len(requirements) <= 256:
+        raise ValueError("expected 1–256 reviewed design requirements")
+    declared = {case["id"] for case in manifest_cases}
+    retained = {case["id"]: case for case in cases}
+    parents = set()
+    owner_by_child = {}
+    parent_items = {}
+    for requirement in requirements:
+        inputs.fields(requirement, ("id", "states"))
+        parent = _identifier(requirement["id"])
+        if parent in parents or parent in all_ids:
+            raise ValueError("design requirement ID collides with another requirement or case: " + parent)
+        parents.add(parent)
+        states = requirement["states"]
+        if not isinstance(states, list) or not 1 <= len(states) <= 256:
+            raise ValueError("expected 1–256 required states for " + parent)
+        regions, labels = set(), set()
+        for state in states:
+            inputs.fields(state, ("case", "kind"), ("keys",))
+            child = _identifier(state["case"])
+            if child not in declared or child not in retained:
+                raise ValueError("required state needs an explicitly declared, retained design case: " + child)
+            if child in owner_by_child:
+                raise ValueError("design case belongs to more than one required state: " + child)
+            if state["kind"] not in ("screen", "keyboard", "a4"):
+                raise ValueError("expected screen, keyboard or a4 evidence for " + child)
+            if "keys" in state:
+                keys = state["keys"]
+                if (state["kind"] != "keyboard" or not isinstance(keys, list) or not 1 <= len(keys) <= 32
+                        or any(not isinstance(k, str) or k not in _NAVIGATION_KEYS for k in keys)):
+                    raise ValueError("expected 1–32 reviewed navigation keys for a keyboard state: " + child)
+            case = retained[child]
+            if "toggle_count" in case:
+                raise ValueError("toggle_count requires a separate native design case: " + child)
+            if "state" not in case:
+                raise ValueError("required design case needs an explicit state label: " + child)
+            label = unicodedata.normalize("NFC", case["state"]).strip()
+            if label in labels:
+                raise ValueError("duplicate state label within design requirement " + parent + ": " + label)
+            labels.add(label)
+            regions.add(case["region"])
+            owner_by_child[child] = parent
+        if len(regions) != 1:
+            raise ValueError("all states of a design requirement must share one retained region: " + parent)
+        parent_items[parent] = {"id": parent, "checker": checker, "case": parent,
+                                "basis": f"Reviewed design manifest · {parent}",
+                                "expectation": f"Match the scoped design in all {len(states)} required states.",
+                                "evidence_requirements": ["case_result"]}
+
+    result = []
+    for item in items:
+        parent = owner_by_child.get(item["case"])
+        if parent is None:
+            result.append(item)
+        elif parent in parent_items:
+            result.append(parent_items.pop(parent))
+    return result
+
+
 def compile_scope(root, config):
     """Derive mandatory rows from trusted source files, independent of the submitted checklist."""
     from .design_browser import validate_options
@@ -272,8 +337,13 @@ def compile_scope(root, config):
         _path(definition["reference_root"], baseline, target, "reference_root")
         _path(definition["target_root"], target, baseline, "target_root")
     else:
-        inputs.fields(definition, ("request", "manifest"), ("external_checker",))
+        inputs.fields(definition, ("request", "manifest"), ("external_checker", "state_checker"))
     checker = definition.get("external_checker", _RESERVED)
+    state_checker = None
+    if "state_checker" in definition:
+        state_checker = inputs.word(definition["state_checker"])
+        if state_checker == _RESERVED or "external_checker" in definition:
+            raise ValueError("design.state_checker needs a distinct local checker for reviewed requirements")
     request_file = _path(definition["request"], baseline, target, "request")
     prompt_bytes = _source(root, request_file, _MAX_PROMPT_BYTES)
     prompt = prompt_bytes.decode("utf-8-sig")
@@ -288,7 +358,9 @@ def compile_scope(root, config):
         manifest_bytes = _source(root, manifest_file, _MAX_MANIFEST_BYTES)
         manifest = json.loads(manifest_bytes, object_pairs_hook=inputs._unique, parse_constant=inputs.invalid_constant)
         manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
-    inputs.fields(manifest, ("regions", "cases"), ("bindings",))
+    inputs.fields(manifest, ("regions", "cases"), ("bindings", "requirements"))
+    if ("requirements" in manifest) != (state_checker is not None):
+        raise ValueError("design requirements and design.state_checker must be selected together")
     regions = _regions(manifest["regions"], discovered=discover)
     omitted, absent, names = _decisions(prompt, regions.values())
     bindings = manifest.get("bindings", [])
@@ -298,7 +370,7 @@ def compile_scope(root, config):
     for binding in bindings:
         inputs.fields(binding, ("checker", "case", "region"))
         pair = inputs.word(binding["checker"]), inputs.word(binding["case"])
-        if pair in bound or pair[0] in (_RESERVED, checker) or _identifier(binding["region"]) not in regions:
+        if pair in bound or pair[0] in (_RESERVED, checker, state_checker) or _identifier(binding["region"]) not in regions:
             raise ValueError("invalid or duplicate design checker binding")
         bound.add(pair)
     raw = manifest["cases"]
@@ -392,7 +464,12 @@ def compile_scope(root, config):
     if not items:
         raise ValueError("DESIGN_SCOPE_REVIEW_REQUIRED: no in-scope design comparisons remain")
     exclusive_pages = {doc: next(iter(owners)) for doc, owners in target_regions.items() if len(owners) == 1}
-    return {"items": items, "cases": cases, "exclusive_pages": exclusive_pages, "excluded_aliases": excluded_aliases, "excluded": excluded, "excluded_cases": excluded_cases,
+    grouped = {}
+    if state_checker is not None:
+        requirements = manifest["requirements"]
+        items = _requirement_rows(requirements, state_checker, manifest["cases"], cases, items, seen)
+        grouped["requirements"] = requirements
+    return {**grouped, "items": items, "cases": cases, "exclusive_pages": exclusive_pages, "excluded_aliases": excluded_aliases, "excluded": excluded, "excluded_cases": excluded_cases,
             "unmatched_exclusions": absent, "regions": names, "request_sha256": hashlib.sha256(prompt_bytes).hexdigest(),
             "manifest_sha256": manifest_sha256, "bindings": bindings}
 

@@ -56,6 +56,8 @@ Map every HTML route in the selected prototype and include each required role, v
 
 Use separate trusted commands when only some regions of a functional suite are in scope. A local `cases-json` checker can instead declare `"case_selection":"requested-v1"`, read the JSON string array in `GARGLI_CASE_IDS`, execute only those cases, and report exactly their IDs. A checker that runs its entire suite and filters its output cannot satisfy this execution contract.
 
+If one planning requirement covers several mandatory states, register its ID once and list each state in the operator manifest. A trusted local checker can supply screen, keyboard and A4 observations for that requirement. [Register and observe a multi-state design requirement](design-states.md)
+
 ### Register a content surface inside a host page
 
 A host header or sidebar can set the application's available width. To compare business content in that layout, register the existing content container on each side and identify the host elements that must stay in place. For example, if the user's original brief says “Exclude the site header and side navigation”, the following complete `design.json` records one desktop page.

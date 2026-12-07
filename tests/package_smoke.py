@@ -44,6 +44,7 @@ def check_artifacts(repo, dist, wheel_dir):
         "gargli.json", "checklist.json", "playwright.config.cjs", "package.json", "package-lock.json", "product/indicator.html",
         "checks/indicator.spec.cjs", "checks/reference.html", "checks/render-reference.cjs",
     ))
+    sample_files.add("examples/design-states/collect_screens.py")
     source_files = set()
     old_roots = {"src", "bindings", "include", "build", ".golem", "bench", "cmake", "fuzz",
                  "samples", "plugins", "test_package", "tools", "golem", ".gargli-build"}
@@ -63,7 +64,7 @@ def check_artifacts(repo, dist, wheel_dir):
                     if archive.extractfile(entry).read() != (repo / relative).read_bytes():
                         raise ValueError(f"source archive example has different bytes: {relative}")
     required = {"LICENSE", "NOTICE", "pyproject.toml", "setup.cfg", "README.md", "README.ko.md",
-                "docs/qa.md", "docs/design-scope.md", "docs/design-toggle-evidence.md", "docs/compose.md", "docs/mcp.md", "docs/progress-aware-repair.ko.md"}
+                "docs/qa.md", "docs/design-states.md", "docs/design-scope.md", "docs/design-toggle-evidence.md", "docs/compose.md", "docs/mcp.md", "docs/progress-aware-repair.ko.md"}
     if not (payload | sample_files | required) <= source_files:
         raise ValueError("source distribution is missing package, notices, guides or examples")
     return wheel, sdist

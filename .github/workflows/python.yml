@@ -45,6 +45,18 @@ jobs:
         run: |
           python -m pip install '.[design]'
           python -m playwright install --only-shell chromium
+      - name: Provision the A4 print evidence renderer
+        shell: bash
+        run: |
+          if ! command -v pdfinfo >/dev/null || ! command -v pdftoppm >/dev/null; then
+            if [[ "$RUNNER_OS" == "Linux" ]]; then
+              sudo apt-get update && sudo apt-get install -y poppler-utils
+            else
+              brew install poppler
+            fi
+          fi
+          pdfinfo -v
+          pdftoppm -v
       - name: Exercise checklist, command, browser and visual checks
         env:
           GARGLI_PLAYWRIGHT_CLI: ${{ github.workspace }}/examples/browser/node_modules/playwright/cli.js

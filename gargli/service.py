@@ -43,6 +43,11 @@ def feedback(rows):
         for field in ("browser_evidence", "progress_metrics", "progress_metrics_issue"):
             if field in row:
                 entry[field] = row[field]
+        if "state_results" in row:
+            entry["states_to_review"] = [
+                {k: state[k] for k in ("case", "kind", "status", "code")}
+                for state in row["state_results"] if state["status"] != "PASS"
+            ]
         remaining.append(entry)
     return remaining
 
@@ -65,6 +70,7 @@ class Service:
         self.config, self.root, self.specs = inputs.settings(self.path)
         design = self.config.get("design")
         self.external_design_checker = design.get("external_checker") if isinstance(design, dict) else None
+        self.state_checker = design.get("state_checker") if isinstance(design, dict) else None
         if "design" in self.config and self.external_design_checker is None:
             self.specs[design_runner.CHECKER] = design_runner.checker_spec()
         state = Path(state_path).absolute()
@@ -105,7 +111,8 @@ class Service:
         }
         if "design" in self.config:
             criteria["design_adapter_version"] = 1
-            criteria["design_runtime"] = design_runner.runtime_identity(external=self.external_design_checker is not None)
+            criteria["design_runtime"] = design_runner.runtime_identity(
+                external=self.external_design_checker is not None, states=self.state_checker is not None)
         # An older contract could name this format while it was still unsupported.
         # Enabling its execution requires a new registration under explicit review.
         if any(spec["format"] == "playwright-browser" for spec in self.specs.values()):
@@ -171,15 +178,16 @@ class Service:
             else:
                 selections = self.history.executable_relocations(self.task, active_head)
         criteria = self._criteria(checker_digests=reviewed, relocations=selections)
-        if any(item["checker"] in (design_runner.CHECKER, self.external_design_checker) or item["id"].startswith("design:")
+        if any(item["checker"] in (design_runner.CHECKER, self.external_design_checker, self.state_checker) or item["id"].startswith("design:")
                for item in contract["items"]):
             raise ValueError("Design cases are generated from the original design sources")
-        if self.external_design_checker:
+        reserved_checker = self.external_design_checker or self.state_checker
+        if reserved_checker:
             # An alias for the same process could score the same deployed observation twice
             # under another item ID, or execute it before the identity probes.
-            argv = self.specs[self.external_design_checker]["argv"]
+            argv = self.specs[reserved_checker]["argv"]
             if any(self.specs.get(item["checker"], {}).get("argv") == argv for item in contract["items"]):
-                raise ValueError("The external design command is reserved for generated design cases")
+                raise ValueError("The selected design command is reserved for generated design cases")
         frozen = {"checklist": contract, "criteria": criteria}
         if "design" in self.config:
             with tempfile.TemporaryDirectory(prefix="gargli-design-scope-") as stage:
@@ -187,6 +195,12 @@ class Service:
                 if baseline != criteria["baseline"]:
                     raise ValueError("Design inputs changed during registration")
                 scope = design_scope.compile_scope(Path(stage).resolve(strict=True), self.config)
+            groups = scope.get("requirements", [])
+            if groups:
+                ids = {group["id"] for group in groups}
+                if any(item["id"] in ids for item in contract["items"]):
+                    raise ValueError("A caller checklist item duplicates a generated design requirement")
+                frozen["design_requirements"] = groups
             accepted, suppressed = [], []
             for item in contract["items"]:
                 exclusion = design_scope.excluded_item(item, scope)
@@ -205,6 +219,9 @@ class Service:
             }
             if self.external_design_checker:
                 frozen["design_scope"]["external_checker"] = self.external_design_checker
+            if self.state_checker:
+                frozen["design_scope"]["state_checker"] = self.state_checker
+                frozen["design_scope"]["requirements"] = groups
             frozen["design_scope"].update(required_items=[item["id"] for item in scope["items"]],
                                           suppressed_items=suppressed)
             if criteria != self._criteria(relocations=selections):
@@ -494,14 +511,33 @@ class Service:
             binary = frozen["criteria"]["programs"][key][0]
             external_design_checker = frozen.get("design_scope", {}).get("external_checker")
             if key == design_runner.CHECKER and "design_cases" in frozen:
-                reports[key] = design_runner.run(self.root, self.config, spec, frozen["design_cases"],
+                native_cases = [case for case in frozen["design_cases"] if case["id"] in selected]
+                reports[key] = design_runner.run(self.root, self.config, spec, native_cases,
                                                  frozen["criteria"]["baseline"], target, preview_packets=design_packets)
             else:
                 record = executions.get(key)
                 try:
                     with (relocation.staged(record, self.root) if record else nullcontext(binary)) as executable:
                         selected_spec = {**spec, "argv": [executable, *spec["argv"][1:]]}
-                        if key == external_design_checker:
+                        if key == self.state_checker:
+                            from . import design_states
+                            try:
+                                with design_states.invocation(
+                                    self.root, self.config["baseline"], self.config["target"],
+                                    frozen["criteria"]["baseline"], target, head,
+                                    frozen["design_requirements"], frozen["design_cases"],
+                                ) as state_request:
+                                    reports[key] = run_checker(selected_spec, list(selected), self.root,
+                                                               state_invocation=state_request)
+                            except (ValueError, OSError):
+                                reason = "DESIGN_STATES_NOT_OBSERVED"
+                                reports[key] = {
+                                    "cases": {k: {"status": "UNVERIFIED", "code": reason, "evidence": "",
+                                                  "observed": "The reviewed design inputs could not be staged."}
+                                              for k in selected},
+                                    "receipt": {"reason": reason, "outcome_unknown": False},
+                                }
+                        elif key == external_design_checker:
                             from . import design_external
                             try:
                                 with design_external.invocation(self.root, self.config["baseline"],
@@ -526,7 +562,7 @@ class Service:
                     break
                 if record:
                     reports[key]["receipt"]["executable_relocation"] = relocation.receipt(record)
-                if key != external_design_checker:
+                if key not in (external_design_checker, self.state_checker):
                     design_scope.guard_observations(reports[key]["cases"], frozen.get("design_excluded_aliases", {}))
             if any(case["code"] in CHECKER_FAULT_CODES for case in reports[key]["cases"].values()):
                 reports[key]["receipt"]["checker_input_digest"] = checker_digest[key]

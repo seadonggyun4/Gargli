@@ -184,6 +184,12 @@ def settings(path):
             raise ValueError("gargli-design is reserved for source-based comparisons")
         specs[key] = spec.copy()
     design = config.get("design")
+    if isinstance(design, dict) and "state_checker" in design:
+        checker = word(design["state_checker"])
+        spec = specs.get(checker, {})
+        if ("external_checker" in design or spec.get("target_mode") != "local-process"
+                or spec.get("format") != "cases-json"):
+            raise ValueError("design.state_checker requires a trusted local-process cases-json checker")
     if isinstance(design, dict) and "external_checker" in design:
         checker = word(design["external_checker"])
         spec = specs.get(checker, {})

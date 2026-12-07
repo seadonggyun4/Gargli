@@ -174,6 +174,7 @@ def _prerequisites(spec, requirements, observation, environment, snapshot):
 
 
 _HINTS = {
+    "PRINT_RENDERER_UNAVAILABLE": "Install Poppler (pdfinfo and pdftoppm) on the QA host and review the new renderer identity.",
     "DESIGN_SOURCE_REQUIRED": "Select the user's original instructions and approved design reference; then revise the checklist.",
     "DESIGN_BROWSER_UNAVAILABLE": "Install the design extra in the selected runner and provision its Chromium.",
     "HISTORY_UNAVAILABLE": "Select an existing registered history.",
@@ -232,6 +233,9 @@ def _inspect(service, now):
     evidence, evidence_issue = None, None
     if policy and snapshot:
         evidence, evidence_issue = _read_evidence(service, policy, contract, snapshot, now)
+    print_items = {group["id"] for group in frozen.get("design_requirements", ())
+                   if any(state["kind"] == "a4" for state in group["states"])}
+    print_tools = frozen["criteria"].get("design_runtime", {}).get("modules", {}).get("pdf_tools", {})
     rows = []
     for item in items:
         key = item["id"]
@@ -240,6 +244,8 @@ def _inspect(service, now):
         issues = [unsupported[key]] if key in unsupported else []
         if item["checker"] == "gargli-design" and importlib.util.find_spec("playwright") is None:
             issues.append("DESIGN_BROWSER_UNAVAILABLE")
+        if key in print_items and not all(print_tools.get(tool) for tool in ("pdfinfo", "pdftoppm")):
+            issues.append("PRINT_RENDERER_UNAVAILABLE")
         req = requirements.get(key)
         if mode == "external-service" and req is None:
             issues.append("PREREQUISITES_UNDECLARED")

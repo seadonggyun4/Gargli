@@ -1,9 +1,10 @@
 global-exclude *
 include pyproject.toml setup.cfg MANIFEST.in LICENSE NOTICE README.md README.ko.md
-include docs/design-toggle-evidence.md docs/design-scope.md docs/compose.md docs/qa.md docs/mcp.md docs/progress-aware-repair.ko.md
+include docs/design-states.md docs/design-toggle-evidence.md docs/design-scope.md docs/compose.md docs/qa.md docs/mcp.md docs/progress-aware-repair.ko.md
 include docs/assets/gargli-banner.gif docs/assets/gargli-banner.webp
 include gargli/*.py
 include gargli/layout_probe.cjs gargli/design_toggle_probe.js gargli/design_count_probe.js
+include examples/design-states/collect_screens.py
 include examples/login/gargli.json examples/login/checklist.json
 include examples/login/checks/login_test.py examples/login/product/login.py
 include examples/browser/gargli.json examples/browser/checklist.json examples/browser/playwright.config.cjs

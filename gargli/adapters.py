@@ -135,7 +135,7 @@ def _stop_group(child):
     return True
 
 
-def _execute(spec, root, buffers, *, phase=None, browser_cache=None, requested_cases=None, design_request=None):
+def _execute(spec, root, buffers, *, phase=None, browser_cache=None, requested_cases=None, design_request=None, state_request=None):
     if os.name != "posix":
         return None, "UNSUPPORTED_PLATFORM"
     env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "TMPDIR") if k in os.environ}
@@ -145,6 +145,8 @@ def _execute(spec, root, buffers, *, phase=None, browser_cache=None, requested_c
         env["PLAYWRIGHT_BROWSERS_PATH"] = browser_cache
     if design_request is not None:
         env["GARGLI_DESIGN_REQUEST"] = str(design_request)
+    if state_request is not None:
+        env["GARGLI_DESIGN_STATE_REQUEST"] = str(state_request)
     if phase is not None:
         env["GARGLI_SERVICE_PHASE"] = phase
     is_probe = phase == "identity"
@@ -432,13 +434,18 @@ def _case(status, code, observed, evidence):
 
 
 def run_checker(spec: dict, cases: list[str], root: Path, *, browser_cases=None, browser_hashes=None,
-                preview_budget=None, layout_budget=None, service_snapshot=None, service_guard=None, design_invocation=None) -> dict:
+                preview_budget=None, layout_budget=None, service_snapshot=None, service_guard=None, design_invocation=None, state_invocation=None) -> dict:
     """Project selected cases from one invocation, plus its shared execution receipt."""
     validate_checker(spec)
     if design_invocation is not None and (spec.get("target_mode") != "external-service"
                                          or not spec.get("service_binding")
                                          or set(cases) != design_invocation[1].cases.keys()):
         raise ValueError("The registered external design checker must own the exact generated case set.")
+    if state_invocation is not None and (
+        spec.get("target_mode") != "local-process" or spec["format"] != "cases-json"
+        or design_invocation is not None or set(cases) != set(state_invocation[1].groups)
+    ):
+        raise ValueError("The local state checker must own the exact generated requirements.")
     if preview_budget is None:
         preview_budget = visual.PreviewBudget()
     if not cases or len(set(cases)) != len(cases) or not all(isinstance(c, str) and c for c in cases):
@@ -451,6 +458,9 @@ def run_checker(spec: dict, cases: list[str], root: Path, *, browser_cases=None,
         request_path = design_invocation[0] if design_invocation is not None else None
         exit_code, reason, service_audit = _external_execution(spec, root, service_snapshot, buffers, service_guard,
                                                                design_request=request_path)
+    elif state_invocation is not None:
+        exit_code, reason = _execute(spec, root, buffers, requested_cases=cases, state_request=state_invocation[0],
+                                     browser_cache=os.environ.get("PLAYWRIGHT_BROWSERS_PATH"))
     elif spec.get("case_selection") == "requested-v1":
         exit_code, reason = _execute(spec, root, buffers, requested_cases=cases)
     elif spec["format"] in FORMATS:
@@ -474,6 +484,16 @@ def run_checker(spec: dict, cases: list[str], root: Path, *, browser_cases=None,
         receipt[f"{name}_bytes_captured"] = len(data)
     evidence = f"stdout:sha256:{receipt['stdout_sha256']}"
     selected = {}
+    if state_invocation is not None:
+        if reason == "EXITED" and exit_code == 0:
+            try:
+                parsed = _parse_report(buffers["stdout"])
+                selected = state_invocation[1].score(parsed, cases)
+            except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
+                receipt["reason"] = "INVALID_REPORT"
+        missing = _case("UNVERIFIED", "DESIGN_STATES_NOT_OBSERVED",
+                        "The required state observations could not be verified.", "")
+        return {"cases": {key: selected.get(key, missing) for key in cases}, "receipt": receipt}
     if reason == "EXITED":
         try:
             report = _parse_report(buffers["stdout"])

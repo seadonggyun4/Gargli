@@ -41,6 +41,10 @@ flowchart TD
 | Run history and checkpoints | SQLite records the contract, submissions and results. Separate file checkpoints preserve recoverable target snapshots. [History](gargli/history.py) · [Checkpoints](gargli/checkpoints.py) |
 | Bounded feedback loop | Gargli compares individual items with the best retained run and returns evidence for the next edit. Stale or uncertain results, stalled progress and exhausted budgets can stop the loop. [Progress](gargli/progress.py) · [Repair guidance](gargli/guidance.py) |
 
+## Gargli 0.11.0 · Check every required screen state
+
+A local design requirement can cover a screen, a keyboard interaction and a printed A4 document under one checklist ID. Gargli compares the evidence from each required state. A missing state blocks an overall pass, and the report identifies any measured differences so the agent can repair them. [Configure a multi-state requirement](docs/design-states.md)
+
 ## Gargli 0.10.0 · Check the design on a running deployment
 
 A local build and its deployment can share the same required screen IDs, CMS exclusions and visual thresholds. Select a trusted Chromium checker for the deployment. It opens each screen through the real service, and Gargli compares the captured pixels, layout and controls with the original design. Each screen counts once. A confirmed mismatch fails the screen. A capture without matching deployment evidence stays unverified and blocks an overall pass. [Deployment checker setup](docs/design-scope.md#check-the-same-design-on-a-deployment)
