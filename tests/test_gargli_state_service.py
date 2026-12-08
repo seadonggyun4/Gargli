@@ -16,8 +16,14 @@ from gargli.mcp_tools import ToolSession
 ROOT = Path(__file__).resolve().parents[1]
 HTML = """<!doctype html><meta charset="utf-8">
 <style>body{margin:0}main{width:240px;height:160px;background:white}
-#marker{width:18px;height:12px;background:#3159ca;margin-left:3px}</style>
+#marker{width:18px;height:12px;background:#3159ca;margin-left:3px}
+#report{display:none}
+@media print {
+  #switch{display:none}
+  #report{display:block;border-top:3px solid black}
+}</style>
 <main><button id="switch" onclick="document.getElementById('details').hidden=false">Details</button>
+<p id="report">Review summary</p>
 <section id="details" hidden><h1>Details</h1><div id="marker"></div></section></main>"""
 
 FUNCTIONAL_CHECK = """import json
@@ -53,6 +59,11 @@ def keyboard(request, parent, case, side, page, *, input_sha256):
                             observe=lambda p: {'open':p.locator('#details').is_visible()})
 
 def print_view(request, parent, case, side, page, *, input_sha256):
+    # The same paper report must render identically with the pointer on or off the screen button.
+    if side == 'reference':
+        page.locator('#switch').hover()
+    else:
+        page.mouse.move(500, 400)
     data = page.pdf(format='A4', print_background=True)
     return pdf_observation(request, parent, case, side, data, input_sha256=input_sha256)
 
@@ -188,8 +199,8 @@ class RequiredStateService(unittest.TestCase):
         self.select_print_and_keyboard()
         target = self.root / 'product/screen.html'
         no_enter = "<script>onkeydown=e=>{if(e.key==='Enter')e.preventDefault()}</script>"
-        print_defect = "@media print{main{border-top:9px solid black}}"
-        target.write_text(HTML.replace('<main>', no_enter+'<main>').replace('</style>', print_defect+'</style>'))
+        broken = HTML.replace('<main>', no_enter+'<main>').replace('3px solid black', '9px solid black')
+        target.write_text(broken)
         registered = self.register('complete')
         wrong, row = self.submit(registered, 'wrong-key-and-print')
         self.assertEqual(wrong['current_verdict'], 'CHANGES_REQUIRED', row)
