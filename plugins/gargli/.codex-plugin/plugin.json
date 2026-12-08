@@ -1,7 +1,7 @@
 {
   "name": "gargli",
   "version": "0.11.0",
-  "description": "Verify a local QA checklist with the project's configured test runners.",
+  "description": "A QA engine for AI coding agents. Gargli checks the implementation against the design and product brief, then rechecks the agent’s fixes against the same criteria.",
   "author": {
     "name": "Gargli contributors",
     "url": "https://github.com/seadonggyun4/Gargli"
@@ -25,8 +25,8 @@
   },
   "interface": {
     "displayName": "Gargli",
-    "shortDescription": "Verify a project checklist with local tests",
-    "longDescription": "Connect a reviewed local runner configuration to register checklists, submit target snapshots for QA, and inspect results in the current conversation.",
+    "shortDescription": "A QA engine for AI coding agents.",
+    "longDescription": "A QA engine for AI coding agents. Gargli checks the implementation against the design and product brief, then rechecks the agent’s fixes against the same criteria.",
     "developerName": "Gargli contributors",
     "category": "Developer Tools",
     "capabilities": [
