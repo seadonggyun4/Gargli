@@ -13,7 +13,7 @@
   <a href="README.md"><img src="https://img.shields.io/badge/docs-English-blue" alt="English documentation"></a>
 </p>
 
-**Gargli는 AI 코딩 에이전트의 QA 엔진입니다.**
+<p align="center"><strong>A QA engine for AI coding agents.</strong></p>
 
 Codex나 Claude가 만든 화면과 동작을 시안·기획과 대조합니다. 어디가 어떻게 다른지 에이전트에 보여주고, 에이전트가 수정하면 같은 기준으로 다시 검수합니다.
 
