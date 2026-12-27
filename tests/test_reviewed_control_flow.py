@@ -172,6 +172,9 @@ class ReviewedControlFlow(unittest.TestCase):
 
     def test_two_activations_verify_each_outcome_after_restoring_the_frozen_state(self):
         # Both controls deliberately write the same field, with distinguishable destinations.
+        # Native buttons can keep painting the pressed state briefly after Escape.
+        # Use a stable fill while preserving the real keyboard focus and activation.
+        style = "<style>button{appearance:none;background:white;border:1px solid black}</style>"
         script = """document.getElementById('other').addEventListener('click',()=>{
           document.getElementById('details').hidden=false;
           document.getElementById('stage').textContent='Keep this stage';
@@ -182,8 +185,8 @@ class ReviewedControlFlow(unittest.TestCase):
             document.activeElement.blur();
           }
         });"""
-        self.ref.write_text(page_html().replace("</script>",script+"</script>"),encoding="utf-8")
-        target = self.correct.replace("</script>",script+"</script>")
+        self.ref.write_text(page_html().replace("</script>", script+"</script>"+style), encoding="utf-8")
+        target = self.correct.replace("</script>", script+"</script>"+style)
         self.target.write_text(target,encoding="utf-8")
         expected = {"selector":"#other","position":2,"role":"button","kind":"activate","key":"Space",
                     "name":"Keep","visible_text":"Keep",
