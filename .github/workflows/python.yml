@@ -53,15 +53,26 @@ jobs:
       - name: Provision the A4 print evidence renderer
         shell: bash
         run: |
-          if ! command -v pdfinfo >/dev/null || ! command -v pdftoppm >/dev/null; then
+          if ! command -v pdfinfo >/dev/null || ! command -v pdftoppm >/dev/null || ! command -v pdftotext >/dev/null; then
             if [[ "$RUNNER_OS" == "Linux" ]]; then
               sudo apt-get update && sudo apt-get install -y poppler-utils
+            elif [[ "$RUNNER_ARCH" == "X64" ]]; then
+              # Intel Homebrew can rebuild the entire Poppler toolchain from source.
+              tools_dir="$RUNNER_TEMP/pdf-tools"
+              mkdir -p "$tools_dir"
+              curl -fsSL --retry 3 https://conda.anaconda.org/conda-forge/osx-64/micromamba-2.10.0-1.tar.bz2 -o "$tools_dir/mamba.tar.bz2"
+              echo "535116f6c9ef426f43ca9500615954951fc6f0664f98d43f0d20bc02d6ee8acf  $tools_dir/mamba.tar.bz2" | shasum -a 256 -c -
+              tar -xjf "$tools_dir/mamba.tar.bz2" -C "$tools_dir" bin/micromamba
+              "$tools_dir/bin/micromamba" create -y -p "$tools_dir/poppler" -c conda-forge poppler=26.12.0
+              export PATH="$tools_dir/poppler/bin:$PATH"
+              echo "$tools_dir/poppler/bin" >> "$GITHUB_PATH"
             else
               brew install poppler
             fi
           fi
           pdfinfo -v
           pdftoppm -v
+          pdftotext -v
       - name: Exercise checklist, command, browser and visual checks
         env:
           GARGLI_PLAYWRIGHT_CLI: ${{ github.workspace }}/examples/browser/node_modules/playwright/cli.js
