@@ -144,7 +144,8 @@ def _read_evidence(service, policy, contract, snapshot, now):
 def _prerequisites(spec, requirements, observation, environment, snapshot):
     if not isinstance(observation, dict):
         return ["ITEM_EVIDENCE_MISSING"]
-    if observation.keys() - {"account", "fixture", "service_identity"}:
+    if (observation.keys() - {"account", "fixture", "service_identity", "component_identities"}
+            or ("component_identities" in observation and spec.get("target_mode") != "external-service")):
         return ["ITEM_EVIDENCE_INVALID"]
     issues = []
     if spec.get("target_mode") == "external-service":
@@ -152,7 +153,12 @@ def _prerequisites(spec, requirements, observation, environment, snapshot):
         expected = expected_service_identity(binding, snapshot) if binding else {}
         # Offline observations also require a scoped environment for legacy bindings.
         expected.setdefault("environment", environment)
-        if not binding or observation.get("service_identity") != expected:
+        if binding and "component_set" in binding:
+            actual = observation.get("component_identities")
+            if ("service_identity" in observation or actual != expected["members"]
+                    or binding["component_set"]["target_snapshot"] != snapshot):
+                issues.append("SERVICE_SCOPE_UNVERIFIED")
+        elif not binding or "component_identities" in observation or observation.get("service_identity") != expected:
             issues.append("SERVICE_SCOPE_UNVERIFIED")
     if "role" in requirements:
         account = observation.get("account")
@@ -174,7 +180,8 @@ def _prerequisites(spec, requirements, observation, environment, snapshot):
 
 
 _HINTS = {
-    "PRINT_RENDERER_UNAVAILABLE": "Install Poppler (pdfinfo and pdftoppm) on the QA host and review the new renderer identity.",
+    "PRINT_RENDERER_UNAVAILABLE": "Install the reviewed Poppler PDF tools on the QA host (native print jobs also require pdftotext).",
+    "PRINT_TOOLCHAIN_CHANGED": "Review the changed native print tools before submitting this print workflow.",
     "DESIGN_SOURCE_REQUIRED": "Select the user's original instructions and approved design reference; then revise the checklist.",
     "DESIGN_BROWSER_UNAVAILABLE": "Install the design extra in the selected runner and provision its Chromium.",
     "HISTORY_UNAVAILABLE": "Select an existing registered history.",
@@ -225,7 +232,7 @@ def _inspect(service, now):
     unsupported = {}
     if not current_issue:
         cases, unsupported = service._plan(frozen)
-        calls, seconds = service._reservation(cases)
+        calls, seconds = service._reservation(cases, frozen)
         budget, reservation_issues = service.history.preview_reservation(
             service.task, contract, snapshot, calls=calls, seconds=seconds)
         global_issues.extend(reservation_issues)
@@ -236,6 +243,17 @@ def _inspect(service, now):
     print_items = {group["id"] for group in frozen.get("design_requirements", ())
                    if any(state["kind"] == "a4" for state in group["states"])}
     print_tools = frozen["criteria"].get("design_runtime", {}).get("modules", {}).get("pdf_tools", {})
+    native_print_items = {control["parent"] for case in frozen.get("design_cases", ())
+                          for control in case.get("control_contracts", ())
+                          if control["target"].get("outcome",{}).get("kind")=="print_job"}
+    native_print_issue = None
+    if native_print_items:
+        from . import control_print
+        observed_tools=control_print.tools_identity()
+        if not all(observed_tools.get(key) for key in ("pdfinfo","pdftotext","pdftoppm")):
+            native_print_issue="PRINT_RENDERER_UNAVAILABLE"
+        elif observed_tools!=frozen.get("print_tools"):
+            native_print_issue="PRINT_TOOLCHAIN_CHANGED"
     rows = []
     for item in items:
         key = item["id"]
@@ -246,6 +264,8 @@ def _inspect(service, now):
             issues.append("DESIGN_BROWSER_UNAVAILABLE")
         if key in print_items and not all(print_tools.get(tool) for tool in ("pdfinfo", "pdftoppm")):
             issues.append("PRINT_RENDERER_UNAVAILABLE")
+        if key in native_print_items and native_print_issue and native_print_issue not in issues:
+            issues.append(native_print_issue)
         req = requirements.get(key)
         if mode == "external-service" and req is None:
             issues.append("PREREQUISITES_UNDECLARED")

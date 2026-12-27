@@ -19,9 +19,12 @@ def runtime_identity(*, external=False, states=False):
     modules = ("design_axes", "design_browser", "design_content", "design_controls", "design_inventory", "design_scope", "design_stability", "design_styles", "design_surfaces", "design_toggles",
                "design_previews", "design_runner", "design_worker", "png", "visual")
     if external:
-        modules += ("adapters", "design_live", "design_external")
+        modules += ("adapters", "design_live", "design_external", "design_components")
     if states:
-        modules += ("adapters", "design_states", "design_live", "design_external")
+        modules += ("adapters", "control_effects", "control_form_browser", "control_forms", "control_navigation", "control_print", "design_batches",
+                    "design_reviewed_controls", "design_states", "design_live", "design_external", "design_components")
+    if external and states:
+        modules += ("control_delivery", "design_state_service")
     files = {name: hashlib.sha256((package / (name + ".py")).read_bytes()).hexdigest()
              for name in modules}
     for probe in ("design_toggle_probe.js", "design_count_probe.js"):

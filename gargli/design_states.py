@@ -17,6 +17,7 @@ import re
 import secrets
 import struct
 import subprocess
+import time
 import zlib
 from tempfile import TemporaryDirectory
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
@@ -83,7 +84,8 @@ def _check_snapshot(root, baseline, target, baseline_digest, snapshot):
 
 
 @contextmanager
-def invocation(root, baseline_paths, target_paths, baseline_digest, snapshot, contract, requirements, cases):
+def invocation(root, baseline_paths, target_paths, baseline_digest, snapshot, contract, requirements, cases,
+               *, service_binding=None, batch=None, alias_cases=None, authority=None, request_id=None, run_id=None):
     if not all(design_external._digest(value) for value in (baseline_digest, snapshot, contract)):
         raise ValueError("Expected exact baseline, snapshot and contract digests.")
     with TemporaryDirectory(prefix="gargli-required-states-") as directory:
@@ -91,11 +93,22 @@ def invocation(root, baseline_paths, target_paths, baseline_digest, snapshot, co
         staged, packets = base / "source", base / "observations"
         staged.mkdir(mode=0o700)
         packets.mkdir(mode=0o700)
-        inputs.inventory(root, [*baseline_paths, *target_paths], copy_to=staged)
-        _check_snapshot(staged, baseline_paths, target_paths, baseline_digest, snapshot)
+        if service_binding is None:
+            inputs.inventory(root, [*baseline_paths, *target_paths], copy_to=staged)
+            _check_snapshot(staged, baseline_paths, target_paths, baseline_digest, snapshot)
+        else:
+            from . import design_components
+            design_components.validate(service_binding)
+            definition = service_binding["component_set"]
+            child_ids = {s["case"] for r in requirements for s in r["states"]}
+            if definition["target_snapshot"] != snapshot or not child_ids <= definition["required_routes"].keys():
+                raise ValueError("The component routes must cover the submitted inventory and required states.")
+            if (inputs.inventory(root, baseline_paths, copy_to=staged) != baseline_digest or
+                    inputs.inventory(root, target_paths) != snapshot):
+                raise ValueError("The local inputs do not match the reviewed submission.")
         entry_digests = {}
         for case in cases:
-            for side in ("reference", "target"):
+            for side in (("reference", "target") if service_binding is None else ("reference",)):
                 entry = case[side]
                 if entry not in entry_digests:
                     with _open_input(staged, entry) as source:
@@ -106,10 +119,27 @@ def invocation(root, baseline_paths, target_paths, baseline_digest, snapshot, co
             "source_root": str(staged), "evidence_root": str(packets), "entries": entry_digests,
             "requirements": requirements, "cases": cases,
         }
+        if authority is not None:
+            request["host_challenge"] = {"request_id": inputs.word(request_id), "run_id": inputs.word(run_id),
+                                         "issued_at_ms": time.time_ns() // 1_000_000}
+        if batch is not None:
+            request["batch"] = batch
+            request["route_entries"] = [{side: case[side] for side in ("reference","target")}
+                                        for case in alias_cases]
+        if service_binding is not None:
+            # Provide collection scope, never the expected identity vector.
+            request["service_routes"] = {"routes": definition["routes"],
+                                         "required_routes": definition["required_routes"]}
+            if "navigation" in definition:
+                request["service_routes"]["navigation"] = definition["navigation"]
         request_path = base / "request.json"
         request_path.write_bytes(_json(request))
-        yield request_path, Batch(request)
-        _check_snapshot(staged, baseline_paths, target_paths, baseline_digest, snapshot)
+        yield request_path, Batch(request, service_binding, authority=authority)
+        if service_binding is None:
+            _check_snapshot(staged, baseline_paths, target_paths, baseline_digest, snapshot)
+        elif (inputs.inventory(staged, baseline_paths) != baseline_digest or
+              inputs.inventory(root, target_paths) != snapshot):
+            raise ValueError("The submitted deployment or staged reference inputs changed.")
 
 
 def _selection(request, parent, child):
@@ -123,6 +153,8 @@ def _binding(request, parent, child):
     state, case = _selection(request, parent, child)
     return {"version": _VERSION, "nonce": request["nonce"], "contract": request["contract"],
             "baseline_sha256": request["baseline_sha256"], "snapshot": request["snapshot"],
+            **({"host_challenge": request["host_challenge"]} if "host_challenge" in request else {}),
+            **({"batch": request["batch"]} if "batch" in request else {}),
             "parent_id": parent, "case_id": child, "state": case["state"], "kind": state["kind"],
             "case_sha256": inputs.digest(case)}
 
@@ -131,6 +163,8 @@ def _envelope(request, parent, child, side, input_sha256, payload):
     if side not in ("reference", "target"):
         raise ValueError("Unknown side of design comparison.")
     _, case = _selection(request, parent, child)
+    if side == "target" and "service_routes" in request:
+        raise ValueError("Deployed targets require a fresh, attributable Chromium observation.")
     if not design_external._digest(input_sha256) or input_sha256 != request["entries"][case[side]]:
         raise ValueError("The observed source entry does not match the frozen inventory.")
     return {"binding": _binding(request, parent, child), "side": side,
@@ -155,7 +189,7 @@ def _route_aliases(request, case, side, url):
         expected = stage / case[side]
         if parts.netloc or Path(unquote(parts.path)) != expected:
             raise ValueError("File observations must use the frozen staged entry.")
-        documents = ((item["reference"], (stage / item[side]).as_uri()) for item in request["cases"])
+        documents = ((item["reference"], (stage / item[side]).as_uri()) for item in request.get("route_entries", request["cases"]))
     else:
         # Resolve a site's relative entries only when its actual mount follows
         # the frozen file tree. Other live routes have only their explicitly
@@ -165,14 +199,14 @@ def _route_aliases(request, case, side, url):
             return {document: case["reference"]}
         mount = parts.path[:-len(suffix)]
         documents = ((item["reference"], urlunsplit((parts.scheme, parts.netloc,
-                     mount + "/" + quote(item[side], safe="/"), "", ""))) for item in request["cases"])
+                     mount + "/" + quote(item[side], safe="/"), "", ""))) for item in request.get("route_entries", request["cases"]))
     destinations = {}
     for reference, destination in documents:
         destinations.setdefault(destination, set()).add(reference)
     return {dest: next(iter(refs)) for dest, refs in destinations.items() if len(refs) == 1}
 
 
-def _measure(request, parent, child, side, page, *, after_keys=False):
+def _measure(request, parent, child, side, page, *, after_keys=False, origin_of=_origin):
     from .design_live import _PageHealth
 
     _, case = _selection(request, parent, child)
@@ -187,7 +221,7 @@ def _measure(request, parent, child, side, page, *, after_keys=False):
         raise ValueError("A nested document needs a separately reviewed observation.")
     if case.get("toggle_count"):
         raise ValueError("This observation does not certify a toggle count proof.")
-    origin = _origin(page)
+    origin = origin_of(page)
     pairs = _route_aliases(request, case, side, page.url)
     if after_keys:
         case = {**case, "actions": []}
@@ -198,7 +232,7 @@ def _measure(request, parent, child, side, page, *, after_keys=False):
         frame = design_browser._measure_page(
             page, health, case, side, case.get("excluded_regions", ()), pairs,
             expected_content=True, keep_scene=False, keep_png=True, origin_url=origin)
-        if _origin(page) != origin or health.issue or health.page_error:
+        if origin_of(page) != origin or health.issue or health.page_error:
             raise ValueError("The observed document left its reviewed local scope or failed.")
         return design_external._encode(frame)
     finally:
@@ -206,13 +240,34 @@ def _measure(request, parent, child, side, page, *, after_keys=False):
         page.remove_listener("requestfailed", health.request_failed)
 
 
-def capture_screen(request, parent_id, case_id, side, page, *, input_sha256):
-    """Measure the frozen selectors on the provider's actual scoped Chromium page."""
+def _screen_payload(request, parent, child, side, page, *, origin_of, reset_state=None,
+                    print_backend=None,navigation_started=None,navigation_finished=None,workflow_backend=None):
+    frame = _measure(request, parent, child, side, page, origin_of=origin_of)
+    payload = {"frame":frame}
+    _, case = _selection(request, parent, child)
+    if "control_contracts" in case:
+        from . import design_reviewed_controls
+        def restored():
+            return _measure(request, parent, child, side, page, after_keys=True, origin_of=origin_of)
+        extra = {"workflow_backend": workflow_backend} if workflow_backend is not None else {}
+        payload["reviewed_controls"] = design_reviewed_controls.capture(
+            page, case, side, frame, restored, reset_state, request=request, print_backend=print_backend,
+            navigation_started=navigation_started,navigation_finished=navigation_finished, **extra)
+    if "form_contract" in case:
+        from . import control_form_browser
+        payload["form"]=control_form_browser.capture(_binding(request,parent,child),side,page,case,frame)
+    return payload
+
+
+def capture_screen(request, parent_id, case_id, side, page, *, input_sha256, reset_state=None,
+                   print_backend=None, workflow_backend=None):
+    """Measure the frozen selectors and any explicitly reviewed control transitions."""
     descriptor, _ = _selection(request, parent_id, case_id)
     if descriptor["kind"] != "screen":
         raise ValueError("Expected a registered screen state.")
-    frame = _measure(request, parent_id, case_id, side, page)
-    return _envelope(request, parent_id, case_id, side, input_sha256, {"frame": frame})
+    payload = _screen_payload(request,parent_id,case_id,side,page,origin_of=_origin,reset_state=reset_state,
+                              print_backend=print_backend, workflow_backend=workflow_backend)
+    return _envelope(request, parent_id, case_id, side, input_sha256, payload)
 
 
 def _key_point(page, observe):
@@ -233,10 +288,15 @@ def _key_point(page, observe):
 
 def capture_keyboard(request, parent_id, case_id, side, page, *, input_sha256, observe):
     """Send the registered keys and record DOM focus and an observed business outcome."""
+    payload = _keyboard_payload(request, parent_id, case_id, side, page, observe, _origin)
+    return _envelope(request, parent_id, case_id, side, input_sha256, payload)
+
+
+def _keyboard_payload(request, parent_id, case_id, side, page, observe, origin_of):
     descriptor, _ = _selection(request, parent_id, case_id)
     if descriptor["kind"] != "keyboard":
         raise ValueError("Expected a registered keyboard state.")
-    frame = _measure(request, parent_id, case_id, side, page)
+    frame = _measure(request, parent_id, case_id, side, page, origin_of=origin_of)
     name = "__gargli_keys_" + secrets.token_hex(16)
     page.evaluate("""key => {
       const events=[];
@@ -248,10 +308,10 @@ def capture_keyboard(request, parent_id, case_id, side, page, *, input_sha256, o
     trace = []
     try:
         before = _key_point(page, observe)
-        origin = _origin(page)
+        origin = origin_of(page)
         for key in descriptor.get("keys", ["Tab"]):
             page.keyboard.press(key)
-            if _origin(page) != origin:
+            if origin_of(page) != origin:
                 raise ValueError("Keyboard action left its reviewed local document.")
             events = page.evaluate("key=>window[key]?.events.splice(0)", name)
             event_key = {"Space":" ", "Shift+Tab":"Tab"}.get(key, key)
@@ -263,9 +323,8 @@ def capture_keyboard(request, parent_id, case_id, side, page, *, input_sha256, o
     finally:
         page.evaluate("""key=>{const e=window[key]; if(e){
           window.removeEventListener('keydown',e.listener,true); delete window[key];}}""", name)
-    final_frame = _measure(request, parent_id, case_id, side, page, after_keys=True)
-    return _envelope(request, parent_id, case_id, side, input_sha256,
-                     {"frame": frame, "final_frame": final_frame, "trace": trace})
+    final_frame = _measure(request, parent_id, case_id, side, page, after_keys=True, origin_of=origin_of)
+    return {"frame": frame, "final_frame": final_frame, "trace": trace}
 
 
 def pdf_observation(request, parent_id, case_id, side, raw_pdf, *, input_sha256):
@@ -371,7 +430,7 @@ def _pdf_page(path, index, size, batch):
     return png.parse(raw, {"width": w, "height": h})
 
 
-def _print_result(reference, target, case, batch):
+def _print_result(reference, target, case, batch, *, identity=None):
     # Render page-by-page, including unpaired pages. The same Poppler invocation
     # computes the two rasters independently from the original print outputs.
     with TemporaryDirectory(prefix="gargli-print-") as directory:
@@ -381,6 +440,12 @@ def _print_result(reference, target, case, batch):
         for size in ref_sizes:
             if any(abs(v - e) > 1 for v, e in zip(sorted(size), (595.276, 841.89))):
                 raise ValueError("The independent reference is not A4.")
+        identity_errors = {}
+        if identity is not None:
+            from . import control_print
+
+            for side, path, sizes_for_side in zip(("reference", "target"), paths, (ref_sizes, sizes)):
+                identity_errors[side] = control_print.page_identity_errors(path, sizes_for_side, identity)
         pages = []
         for index in range(max(len(ref_sizes),len(sizes))):
             frames = [(_pdf_page(path, index + 1, sizeset[index], batch) if index < len(sizeset) else None)
@@ -393,9 +458,10 @@ def _print_result(reference, target, case, batch):
             pages.append({"page":index + 1, "reference_sha256":a.sha256 if a else None,
                           "current_sha256":b.sha256 if b else None, "size_match":matching_size,
                           "changed_fraction":fraction})
-    passed = all(p["size_match"] and p["changed_fraction"] <= case.get("max_changed_fraction", 0) for p in pages)
+    passed = not any(identity_errors.values()) and all(p["size_match"] and p["changed_fraction"] <= case.get("max_changed_fraction", 0) for p in pages)
     return {"status":"PASS" if passed else "FAIL", "code":"PRINT_MATCH" if passed else "PRINT_MISMATCH",
-            "pages":pages, "reference_pdf_sha256":ref_hash, "target_pdf_sha256":current_hash}
+            "pages":pages, "reference_pdf_sha256":ref_hash, "target_pdf_sha256":current_hash,
+            **({"print_identity_errors": identity_errors} if identity is not None else {})}
 
 
 def _trace(value, keys):
@@ -414,31 +480,56 @@ def _trace(value, keys):
     return value
 
 
-def _screen_pair(ref, current, case, batch, repeats):
+def _screen_pair(ref, current, case, batch, repeats, reviewed=None, repeat_reviewed=None, binding=None):
     def frame(value, side):
         return design_external._observation(value, case, side, batch, design_external.PACKET_VERSION)
 
     a, b = frame(ref, "reference"), frame(current, "target")
     if not a.content_observed:
         raise ValueError("The reference region lacks observed content.")
+    diagnostics = []
+    if reviewed is not None:
+        from . import design_reviewed_controls
+        if "form_contract" in case:
+            from . import control_form_browser
+            compare = control_form_browser.compare
+        else:
+            compare = design_reviewed_controls.compare
+        b, diagnostics = compare(case,a,b,*reviewed,binding=binding,batch=batch)
     result = design_browser._difference(a, b, case, None)
     if repeats:
         # Validate offered material even when no repeat would be necessary.
         again_a, again_b = frame(repeats[0], "reference"), frame(repeats[1], "target")
+        if reviewed is not None:
+            again_b, repeated = compare(case,again_a,again_b,*repeat_reviewed,
+                                                                binding=binding,batch=batch)
+            if repeated != diagnostics:
+                raise ValueError("Reviewed control results differed between observations.")
         result = design_stability.classify(result, a, b, lambda: again_a, lambda: again_b)
     else:
         result = design_stability.classify(result, a, b, design_external._repeat_unavailable,
                                            design_external._repeat_unavailable)
     details = result["visual_evidence"]
+    if diagnostics:
+        if any(row["status"] != "PASS" for row in diagnostics):
+            result.update(status="FAIL", code="DESIGN_REVIEWED_CONTROL_MISMATCH")
+            details["controls_match"] = False
+        details["reviewed_controls"] = diagnostics
     return {"status": result["status"], "code": result["code"], "reference_sha256": a.pixels.sha256,
             "target_sha256": b.pixels.sha256, **{k: details[k] for k in (
-                "changed_pixels", "unmatched_extent_pixels", "controls_match", "geometry_within_tolerance",
-                "current_minus_reference_px", "threshold", "render_stability") if k in details}}
+                "changed_pixels", "unmatched_extent_pixels", "strict_pixels", "controls_match", "geometry_within_tolerance",
+                "current_minus_reference_px", "threshold", "render_stability", "reviewed_controls") if k in details}}
 
 
-def _screen_result(ref, current, case, state, batch, repeats):
+def _screen_result(ref, current, case, state, batch, repeats, binding=None):
     keyboard = state["kind"] == "keyboard"
     fields = ("frame", "trace", "final_frame") if keyboard else ("frame",)
+    review_field = ("form" if "form_contract" in case else
+                    "reviewed_controls" if "control_contracts" in case else None)
+    if review_field:
+        if keyboard:
+            raise ValueError("A reviewed control transition requires a grouped screen observation.")
+        fields = (*fields,review_field)
     for observation in (ref, current, *(repeats or ())):
         inputs.fields(observation, fields)
     if case.get("toggle_count"):
@@ -446,7 +537,9 @@ def _screen_result(ref, current, case, state, batch, repeats):
     def pair(field):
         return [obs[field] for obs in repeats] if repeats else None
 
-    outcome = _screen_pair(ref["frame"], current["frame"], case, batch, pair("frame"))
+    outcome = _screen_pair(ref["frame"], current["frame"], case, batch, pair("frame"),
+                           (ref[review_field],current[review_field]) if review_field else None,
+                           pair(review_field) if review_field else None,binding)
     if keyboard:
         keys = state.get("keys", ["Tab"])
         expected, actual = _trace(ref["trace"], keys), _trace(current["trace"], keys)
@@ -475,8 +568,12 @@ class _ProofError(ValueError):
 
 
 class Batch:
-    def __init__(self, request):
+    def __init__(self, request, service_binding=None, *, authority=None):
+        if ("host_challenge" in request) != (authority is not None):
+            raise ValueError("The host challenge requires a frozen verification authority.")
+        self.authority = authority
         self.request = request
+        self.service_binding = service_binding
         self.groups = {r["id"]:r for r in request["requirements"]}
         self.remaining = BATCH_LIMIT
         self.remaining_pixels = 512 * 1024**2
@@ -502,18 +599,80 @@ class Batch:
                 "repeat_reference" in packet and state["kind"] == "a4"):
             raise ValueError("Expected a complete independent browser pair.")
         expected = _binding(self.request,parent,child)
+        deployment_observations = {}
+        host_receipts = {}
         for name, envelope in packet.items():
             side = "reference" if name.endswith("reference") else "target"
-            inputs.fields(envelope, ("binding","side","input_sha256","payload"))
+            deployed = self.service_binding is not None and side == "target"
+            fields = ("binding", "side", "input_sha256", "payload")
+            if self.authority is not None:
+                if "host_evidence" not in envelope:
+                    raise _ProofError("HOST_PROOF_UNAVAILABLE")
+                fields = (*fields, "host_evidence")
+            inputs.fields(envelope, (*fields, "deployment") if deployed else fields)
+            source = self.request["snapshot"] if deployed else self.request["entries"][case[side]]
             if (inputs.digest(envelope["binding"]) != inputs.digest(expected) or envelope["side"] != side or
-                    envelope["input_sha256"] != self.request["entries"][case[side]]):
+                    envelope["input_sha256"] != source):
                 raise _ProofError("STATE_BINDING_MISMATCH")
+            if self.authority is not None:
+                from . import in_app_host
+
+                try:
+                    # Collisions across owners must invalidate *both* observations. The
+                    # same ledger is joined across all batches before final scoring.
+                    keys = in_app_host.verify(self.request, parent, child, side, envelope, self.authority, set(),
+                                              repeat=name.startswith("repeat_"))
+                except (ValueError, OSError) as error:
+                    raise _ProofError("HOST_PROOF_INVALID") from error
+                for key in keys:
+                    self.transactions.setdefault("in-app:" + key, set()).add((parent, child, name))
+                host_receipts[name] = inputs.digest(envelope["host_evidence"]["statement"])
+            if deployed:
+                from . import design_state_service
+                evidence = design_state_service.verify(envelope, self.service_binding, self.service_audit)
+                owner = (parent, child, name)
+                for key in evidence.pop("_transaction_keys"):
+                    self.transactions.setdefault(key, set()).add(owner)
+                deployment_observations[name] = evidence
         ref, target = packet["reference"]["payload"], packet["current"]["payload"]
         if state["kind"] == "a4":
-            result = _print_result(ref, target, case, self)
+            result = _print_result(ref, target, case, self, identity=state.get("print_identity"))
         else:
             repeats = [packet[name]["payload"] for name in ("repeat_reference","repeat_current")] if "repeat_reference" in packet else None
-            result = _screen_result(ref, target, case, state, self, repeats)
+            result = _screen_result(ref, target, case, state, self, repeats, expected)
+            if case.get("control_contracts"):
+                for name,envelope in packet.items():
+                    for sample in envelope["payload"]["reviewed_controls"]:
+                        activation=sample["activation"] or {}
+                        if activation.get("kind")=="print_job":
+                            print_proof=activation["proof"]
+                            tokens=("print-job:"+print_proof["job_id"],
+                                    "native-save:"+print_proof["native_receipt_sha256"],
+                                    "preview-target:"+print_proof["preview_target_sha256"])
+                            preview=print_proof["service_receipt_sha256"]
+                            if preview is not None:
+                                if self.service_binding is None or not name.endswith("current"):
+                                    raise ValueError("A local print job cannot claim a deployed preview receipt.")
+                                # Several controls in this exact captured view may use its one
+                                # preview; a different state, side or repeat needs its own.
+                                self.transactions.setdefault("print-preview:"+preview,set()).add((parent,child,name))
+                        elif activation.get("kind") == "workflow":
+                            from . import control_effects
+
+                            tokens = control_effects.transaction_keys(activation)
+                        elif activation.get("kind")=="navigation":
+                            tokens=("navigation:"+activation["capture_id"],)
+                        else:
+                            continue
+                        for token in tokens:
+                            self.transactions.setdefault(token,set()).add((parent,child,name+":"+sample["id"]))
+        if host_receipts:
+            result["in_app_host"] = {"statements_sha256": host_receipts,
+                                     "authority_sha256": inputs.digest(self.authority)}
+        if deployment_observations:
+            result["deployment_observation"] = deployment_observations["current"]
+            if len(deployment_observations) > 1:
+                result["deployment_repeat"] = deployment_observations["repeat_current"]
         return {**result, "packet_sha256":proof["packet_sha256"]}
 
     def _parent(self, parent, rows):
@@ -550,6 +709,10 @@ class Batch:
             except _BAD:
                 result = {"status": "UNVERIFIED", "code": "STATE_EVIDENCE_UNVERIFIED"}
             results.append({"case": child, "kind":state["kind"], **result})
+        return self._verdict(results, invalid)
+
+    @staticmethod
+    def _verdict(results, invalid):
         counts = {s:sum(r["status"] == s for r in results) for s in ("PASS","FAIL","UNVERIFIED")}
         status = ("UNVERIFIED" if invalid or not results or counts["UNVERIFIED"] else
                   "FAIL" if counts["FAIL"] else "PASS")
@@ -559,7 +722,9 @@ class Batch:
                            f"{counts['UNVERIFIED']} unverified.",
                 "evidence":"sha256:" + inputs.digest(results), "state_results":results}
 
-    def score(self, report, requested_parent_ids):
+    def score(self, report, requested_parent_ids, *, service_audit=None):
+        self.service_audit = service_audit
+        self.transactions = {}
         requested = set(requested_parent_ids)
         rows = {}
         try:
@@ -573,4 +738,14 @@ class Batch:
                 rows[parent] = row
         except _BAD:
             rows.clear()
-        return {parent:self._parent(parent, rows.get(parent)) for parent in requested_parent_ids}
+        results = {parent:self._parent(parent, rows.get(parent)) for parent in requested_parent_ids}
+        reused = {(parent, child) for owners in self.transactions.values() if len(owners) > 1
+                  for parent, child, _ in owners}
+        for parent in {parent for parent, _ in reused}:
+            children = results[parent]["state_results"]
+            for i, child in enumerate(children):
+                if (parent, child["case"]) in reused:
+                    children[i] = {"case": child["case"], "kind": child["kind"],
+                                   "status": "UNVERIFIED", "code": "STATE_RESPONSE_REPLAY"}
+            results[parent] = self._verdict(children, True)
+        return results

@@ -44,7 +44,7 @@ def _check_baseline(root, paths, sha, *, copy_to=None):
 
 
 @contextmanager
-def invocation(root, baseline, baseline_sha256, cases):
+def invocation(root, baseline, baseline_sha256, cases, *, component_set=None):
     with ExitStack() as resources:
         try:
             directory = Path(resources.enter_context(TemporaryDirectory(prefix="gargli-live-design-")))
@@ -55,11 +55,15 @@ def invocation(root, baseline, baseline_sha256, cases):
             request = {"version": 1, "nonce": secrets.token_hex(32), "baseline_sha256": baseline_sha256,
                        "baseline": baseline, "reference_root": str(reference), "evidence_root": str(evidence),
                        "cases": cases}
+            if component_set is not None:
+                # The browser receives route selectors only. Actual service identities
+                # must come independently from the responses and the probe.
+                request["component_routes"] = component_set["routes"]
             path = directory / "request.json"
             path.write_text(json.dumps(request, allow_nan=False), encoding="utf-8")
         except OSError as error:
             raise ReferenceUnavailable("Could not stage the registered design source.") from error
-        yield path, Batch(request)
+        yield path, Batch(request, component_set=component_set)
         _check_baseline(reference, baseline, baseline_sha256)
 
 
@@ -298,7 +302,8 @@ def _repeat_unavailable():
 
 
 class Batch:
-    def __init__(self, request):
+    def __init__(self, request, *, component_set=None):
+        self.component_set = component_set
         self.request = request
         self.cases = {c["id"]: c for c in request["cases"]}
         self.remaining = BATCH_LIMIT
@@ -332,7 +337,14 @@ class Batch:
                 or inputs.digest(packet["viewport"]) != inputs.digest(case["viewport"])
                 or packet["service_identity"] != row["service_identity"] or not _digest(packet["target_url_sha256"])):
             raise ValueError("Incorrect design observation binding.")
-        witnesses = _response_evidence(packet["response_evidence"], row["service_identity"], packet["document_url_sha256"])
+        if self.component_set is None:
+            witnesses = _response_evidence(packet["response_evidence"], row["service_identity"], packet["document_url_sha256"])
+        else:
+            from . import design_components
+            if row["service_identity"] is not None:
+                raise ValueError("Component observations must not claim a shared deployment identity.")
+            witnesses = design_components.witnesses(self.component_set, case["id"],
+                                                    packet["response_evidence"], packet["document_url_sha256"])
         reference = _observation(packet["reference"], case, "reference", self, version)
         current = _observation(packet["current"], case, "target", self, version)
         promotions, issues = packet["promotions"], packet["promotion_issues"]

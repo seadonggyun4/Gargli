@@ -262,11 +262,54 @@ def _regions(raw, *, discovered):
     return result
 
 
-def _requirement_rows(requirements, checker, manifest_cases, cases, items, all_ids):
+def _surface_assignments(root, ownership, owner_by_child, retained, declared):
+    """Match reviewed identities against the independently generated required surfaces."""
+    if not isinstance(ownership, list) or not 1 <= len(ownership) <= 256:
+        raise ValueError("surface_ownership needs 1–256 reviewed assignments")
+    common = ("reference", "target", "viewport")
+    selectors = ("reference_selector", "target_selector")
+
+    def scene(value):
+        # Preserve JSON types (Python treats true and 1 as equal).
+        return inputs.digest([value[k] for k in common] + [value.get("actions", [])])
+
+    def surface_key(value, region):
+        return region, scene(value), value["reference_selector"], value["target_selector"]
+
+    claimed, hashes, generated = set(), {}, {}
+    for key, case in retained.items():
+        if key not in declared:
+            generated.setdefault(surface_key(case, case["region"]), []).append(case)
+    for entry in ownership:
+        inputs.fields(entry, ("parent", "state", "reference_sha256", "actions", *common, *selectors))
+        parent, child = _identifier(entry["parent"]), _identifier(entry["state"])
+        if child not in declared or owner_by_child.get(child) != parent:
+            raise ValueError("surface_ownership needs a retained state of the named requirement: " + child)
+        owner = retained[child]
+        for key in selectors:
+            _label(entry[key])
+        if scene(owner) != scene(entry):
+            raise ValueError("surface_ownership does not identify the owning state's page, target, viewport and actions")
+        candidates = generated.get(surface_key(entry, owner["region"]), ())
+        if len(candidates) != 1 or candidates[0]["id"] in claimed:
+            raise ValueError("surface_ownership needs one unique, unclaimed generated whole-surface observation")
+        source = owner["reference"]
+        if source not in hashes:
+            with _open_input(root, source) as handle:
+                hashes[source] = hashlib.file_digest(handle, "sha256").hexdigest()
+        if entry["reference_sha256"] != hashes[source]:
+            raise ValueError("surface_ownership reference SHA-256 does not match the frozen file: " + source)
+        surface = candidates[0]
+        claimed.add(surface["id"])
+        yield parent, owner, surface
+
+
+def _requirement_rows(root, manifest, checker, cases, items, all_ids):
     """Group only explicitly mapped, retained observations; keep every other row mandatory."""
+    requirements = manifest["requirements"]
     if not isinstance(requirements, list) or not 1 <= len(requirements) <= 256:
         raise ValueError("expected 1–256 reviewed design requirements")
-    declared = {case["id"] for case in manifest_cases}
+    declared = {case["id"] for case in manifest["cases"]}
     retained = {case["id"]: case for case in cases}
     parents = set()
     owner_by_child = {}
@@ -282,7 +325,7 @@ def _requirement_rows(requirements, checker, manifest_cases, cases, items, all_i
             raise ValueError("expected 1–256 required states for " + parent)
         regions, labels = set(), set()
         for state in states:
-            inputs.fields(state, ("case", "kind"), ("keys",))
+            inputs.fields(state, ("case", "kind"), ("keys", "print_identity"))
             child = _identifier(state["case"])
             if child not in declared or child not in retained:
                 raise ValueError("required state needs an explicitly declared, retained design case: " + child)
@@ -290,6 +333,12 @@ def _requirement_rows(requirements, checker, manifest_cases, cases, items, all_i
                 raise ValueError("design case belongs to more than one required state: " + child)
             if state["kind"] not in ("screen", "keyboard", "a4"):
                 raise ValueError("expected screen, keyboard or a4 evidence for " + child)
+            if "print_identity" in state:
+                from . import control_print
+
+                if state["kind"] != "a4":
+                    raise ValueError("print_identity belongs to an A4 state.")
+                control_print.validate(state["print_identity"])
             if "keys" in state:
                 keys = state["keys"]
                 if (state["kind"] != "keyboard" or not isinstance(keys, list) or not 1 <= len(keys) <= 32
@@ -313,6 +362,22 @@ def _requirement_rows(requirements, checker, manifest_cases, cases, items, all_i
                                 "expectation": f"Match the scoped design in all {len(states)} required states.",
                                 "evidence_requirements": ["case_result"]}
 
+    if "surface_ownership" in manifest:
+        requirements = [{**group, "states": list(group["states"])} for group in requirements]
+        parent_states = {group["id"]: group["states"] for group in requirements}
+        for parent, owner, surface in _surface_assignments(
+                root, manifest["surface_ownership"], owner_by_child, retained, declared):
+            # No observation or tolerance is removed. This parent must now additionally
+            # produce fresh evidence for the whole surface, with its focal state visible.
+            child = surface["id"]
+            surface["required_visible"] = {k: owner[k] for k in ("reference_selector", "target_selector")}
+            parent_states[parent].append({"case": child, "kind": "screen", "surface_for": owner["id"]})
+            owner_by_child[child] = parent
+        for parent, states in parent_states.items():
+            supplemental = sum("surface_for" in state for state in states)
+            if supplemental:
+                parent_items[parent]["expectation"] += f" Verify {supplemental} additional whole-surface observations."
+
     result = []
     for item in items:
         parent = owner_by_child.get(item["case"])
@@ -320,7 +385,165 @@ def _requirement_rows(requirements, checker, manifest_cases, cases, items, all_i
             result.append(item)
         elif parent in parent_items:
             result.append(parent_items.pop(parent))
-    return result
+    return result, requirements
+
+
+def _control_side(side):
+    """Validate one exact button or a noninteractive reference label."""
+    inputs.fields(side, ("selector", "position", "role", "name", "visible_text", "kind"), ("key", "outcome", "workflow"))
+    _label(side["selector"])
+    if type(side["position"]) is not int or not 1 <= side["position"] <= 512:
+        raise ValueError("control position must identify one visible widget slot (1–512)")
+    for key in ("name", "visible_text"):
+        value = side[key]
+        if not isinstance(value, str) or len(value) > 512 or "\0" in value:
+            raise ValueError("expected bounded, exact control name and visible text")
+    kind = side["kind"]
+    if kind == "workflow":
+        from . import control_effects
+        control_effects.validate(side)
+        return
+    if "workflow" in side:
+        raise ValueError("Only a reviewed workflow widget can declare its own steps.")
+    outcome = side.get("outcome")
+    typed = outcome.get("kind") if isinstance(outcome, dict) else None
+    if kind == "static":
+        if side["role"] != "static" or side["name"] != "" or not side["visible_text"].strip():
+            raise ValueError("a static label needs visible text and no widget role or name")
+    elif kind in ("activate", "disabled"):
+        roles = ("button","link") if typed == "navigation" and kind == "activate" else ("button",)
+        if side["role"] not in roles or not side["name"].strip():
+            raise ValueError("a reviewed button needs its exact accessible name and role")
+    else:
+        raise ValueError("expected static, disabled or activate control kind")
+    if kind != "activate":
+        if "key" in side or "outcome" in side:
+            raise ValueError("only an activatable button can declare a key and outcome")
+        return
+    keys = ("Enter","Space","Click") if typed in ("navigation","print_job") else ("Enter","Space")
+    if side.get("key") not in keys or "outcome" not in side:
+        raise ValueError("an activatable button needs a reviewed activation key and outcome")
+    outcome = side["outcome"]
+    if typed == "navigation":
+        from . import control_navigation
+        control_navigation.validate(outcome)
+        return
+    if typed == "print_job":
+        from . import control_print
+        control_print.validate(outcome)
+        return
+    inputs.fields(outcome, ("selector", "before", "after"))
+    _label(outcome["selector"])
+    for value in (outcome["before"], outcome["after"]):
+        if value is not None and (not isinstance(value, str) or len(value) > 512 or "\0" in value):
+            raise ValueError("an outcome must be exact visible text, or null for absence")
+    if outcome["before"] == outcome["after"]:
+        raise ValueError("activation needs a measurable change of outcome")
+
+
+def _attach_control_contracts(root, entries, requirements, cases):
+    """Bind reviewed operations only to their exact retained child and reference bytes."""
+    if not isinstance(entries, list) or not 1 <= len(entries) <= 256:
+        raise ValueError("control_contracts requires 1–256 operator-reviewed controls")
+    screens = {(g["id"], s["case"]) for g in requirements for s in g["states"]
+               if s["kind"] == "screen" and "surface_for" not in s}
+    by_case = {c["id"]: c for c in cases}
+    ids, positions, selectors, hashes = set(), {}, set(), {}
+    for row in entries:
+        inputs.fields(row, ("id", "parent", "case", "reference_sha256", "reference", "target"),
+                      ("pdf_max_changed_fraction", "after_static"))
+        key = _identifier(row["id"])
+        child = _identifier(row["case"])
+        if key in ids or (_identifier(row["parent"]), child) not in screens:
+            raise ValueError("control needs a unique ID and its explicitly registered screen parent and case")
+        case = by_case[child]
+        source = case["reference"]
+        if source not in hashes:
+            with _open_input(root, source) as handle:
+                hashes[source] = hashlib.file_digest(handle, "sha256").hexdigest()
+        if row["reference_sha256"] != hashes[source]:
+            raise ValueError("control_contracts reference SHA-256 does not match the frozen design source: " + source)
+        ids.add(key)
+        _control_side(row["reference"])
+        _control_side(row["target"])
+        for side in ("reference", "target"):
+            binding = row[side]
+            position = (child, side, binding["position"])
+            selector = (child, side, binding["selector"].strip())
+            if selector in selectors:
+                raise ValueError("control selectors must be unique on each side of a state")
+            occupants = positions.setdefault(position, [])
+            if side == "reference" and "after_static" in row:
+                # Passive labels consume no widget slot. The first actual widget
+                # after them shares their source ordinal, but has its own target slot.
+                if (not occupants or row["after_static"] != [p["id"] for p in occupants]
+                        or any(p["reference"]["kind"] != "static" for p in occupants)
+                        or binding["kind"] not in ("activate", "disabled", "workflow") or binding["role"] != "button"):
+                    raise ValueError("after_static must name the exact preceding labels of this source button")
+                first = occupants[0]["target"]["position"]
+                slots = [p["target"]["position"] for p in occupants] + [row["target"]["position"]]
+                if slots != list(range(first, first + len(slots))):
+                    raise ValueError("after_static needs consecutive, ordered product slots")
+            elif occupants:
+                if side != "reference" or binding["kind"] != "static" or occupants[-1]["reference"]["kind"] != "static":
+                    raise ValueError("A shared source slot needs distinct static labels and an explicit trailing button")
+                if row["target"]["position"] <= occupants[-1]["target"]["position"]:
+                    raise ValueError("shared static reference labels must declare increasing target positions")
+            occupants.append(row)
+            selectors.add(selector)
+        pair = (row["reference"]["kind"], row["target"]["kind"])
+        if pair == ("workflow", "workflow"):
+            if (row["reference"]["role"] != row["target"]["role"]
+                    or not row["target"]["name"].strip()
+                    or row["reference"]["workflow"]["disabled"] != row["target"]["workflow"]["disabled"]):
+                raise ValueError("Paired workflows require the same role, lock state and a named product widget.")
+        elif pair not in (("activate", "activate"), ("disabled", "disabled"), ("static", "activate")):
+            raise ValueError("expected matching button kinds or a static reference with an activatable target")
+        bindings = case.setdefault("control_contracts", [])
+        typed = [row[side].get("outcome",{}).get("kind") for side in ("reference","target")]
+        if any(typed) and (typed[0] != typed[1] or pair != ("activate","activate")):
+            raise ValueError("A typed workflow needs the same observed action kind on both sides.")
+        if typed[0] == "print_job":
+            fraction = row.get("pdf_max_changed_fraction", 0)
+            if type(fraction) not in (int, float) or not 0 <= fraction <= 0.1:
+                raise ValueError("pdf_max_changed_fraction must be a number between 0 and 0.1")
+            # Freeze the paper comparison independently from the on-screen preview.
+            row = {**row, "pdf_max_changed_fraction": fraction}
+        elif "pdf_max_changed_fraction" in row:
+            raise ValueError("pdf_max_changed_fraction requires a print_job on both sides")
+        if typed[0]=="navigation" and any(c["target"].get("outcome",{}).get("kind")=="navigation" for c in bindings):
+            raise ValueError("Each reviewed screen supports one final destination navigation.")
+        if len(bindings) >= 8:
+            raise ValueError("each screen supports at most eight reviewed controls")
+        bindings.append(row)
+
+
+def _attach_form_contracts(root, entries, requirements, cases):
+    """Bind each operator-reviewed form sequence to one existing screen and frozen HTML."""
+    from . import control_forms
+    if not isinstance(entries,list) or not 1 <= len(entries) <= 256:
+        raise ValueError("form_contracts requires 1–256 explicit screen bindings")
+    screens = {(group["id"],state["case"]) for group in requirements for state in group["states"]
+               if state["kind"]=="screen" and "surface_for" not in state}
+    index = {case["id"]:case for case in cases}
+    used = {c["id"] for case in cases for c in case.get("control_contracts", ())}
+    shas = {}
+    for row in entries:
+        control_forms.validate(row)
+        key, parent, child = (_identifier(row[k]) for k in ("id","parent","case"))
+        if key in used or (parent,child) not in screens:
+            raise ValueError("A form requires a unique ID and its exact registered screen.")
+        case = index[child]
+        if "form_contract" in case or "control_contracts" in case:
+            raise ValueError("A screen cannot independently run two sets of reviewed form actions.")
+        source = case["reference"]
+        if source not in shas:
+            with _open_input(root,source) as handle:
+                shas[source]=hashlib.file_digest(handle,"sha256").hexdigest()
+        if row["reference_sha256"]!=shas[source]:
+            raise ValueError("form_contracts reference SHA-256 differs from the frozen design source.")
+        case["form_contract"]=row
+        used.add(key)
 
 
 def compile_scope(root, config):
@@ -337,7 +560,7 @@ def compile_scope(root, config):
         _path(definition["reference_root"], baseline, target, "reference_root")
         _path(definition["target_root"], target, baseline, "target_root")
     else:
-        inputs.fields(definition, ("request", "manifest"), ("external_checker", "state_checker"))
+        inputs.fields(definition, ("request", "manifest"), ("external_checker", "state_checker", "in_app_host"))
     checker = definition.get("external_checker", _RESERVED)
     state_checker = None
     if "state_checker" in definition:
@@ -358,7 +581,16 @@ def compile_scope(root, config):
         manifest_bytes = _source(root, manifest_file, _MAX_MANIFEST_BYTES)
         manifest = json.loads(manifest_bytes, object_pairs_hook=inputs._unique, parse_constant=inputs.invalid_constant)
         manifest_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
-    inputs.fields(manifest, ("regions", "cases"), ("bindings", "requirements"))
+    inputs.fields(manifest, ("regions", "cases"), ("bindings", "requirements", "surface_ownership", "state_batches", "control_contracts", "form_contracts"))
+    if "surface_ownership" in manifest and "requirements" not in manifest:
+        raise ValueError("surface_ownership requires reviewed design requirements")
+    external_states = "requirements" in manifest and "external_checker" in definition
+    if external_states:
+        selected_spec = config.get("checkers", {}).get(checker, {})
+        if not selected_spec.get("service_binding", {}).get("component_set"):
+            raise ValueError("Grouped deployment requirements need an operator-reviewed component_set "
+                             "with required routes for each design case.")
+        state_checker = checker
     if ("requirements" in manifest) != (state_checker is not None):
         raise ValueError("design requirements and design.state_checker must be selected together")
     regions = _regions(manifest["regions"], discovered=discover)
@@ -466,9 +698,34 @@ def compile_scope(root, config):
     exclusive_pages = {doc: next(iter(owners)) for doc, owners in target_regions.items() if len(owners) == 1}
     grouped = {}
     if state_checker is not None:
-        requirements = manifest["requirements"]
-        items = _requirement_rows(requirements, state_checker, manifest["cases"], cases, items, seen)
+        if external_states and any("toggle_count" in case for case in cases):
+            raise ValueError("Grouped deployment evidence cannot certify the toggle_count binding.")
+        items, requirements = _requirement_rows(root, manifest, state_checker, cases, items, seen)
         grouped["requirements"] = requirements
+    if "in_app_host" in definition:
+        from .in_app_host import validate_authority
+
+        owned = {s["case"] for group in grouped.get("requirements", []) for s in group["states"]}
+        if not owned or owned != {case["id"] for case in cases}:
+            raise ValueError("In-app host evidence requires an explicit owner for every retained design case.")
+        if any(s["kind"] == "a4" and "print_identity" not in s
+               for group in grouped["requirements"] for s in group["states"]):
+            raise ValueError("Host A4 states require a frozen page identity and ordered recipient list.")
+        grouped["in_app_host"] = validate_authority(definition["in_app_host"])
+    if "control_contracts" in manifest:
+        if not state_checker:
+            raise ValueError("control_contracts requires an operator-selected grouped state checker")
+        _attach_control_contracts(root, manifest["control_contracts"], grouped["requirements"], cases)
+    if "form_contracts" in manifest:
+        if not state_checker:
+            raise ValueError("form_contracts requires a grouped screen checker.")
+        _attach_form_contracts(root, manifest["form_contracts"], grouped["requirements"], cases)
+    if "state_batches" in manifest:
+        from .design_batches import compile_plan
+        if not state_checker:
+            raise ValueError("state_batches requires an explicitly grouped state checker.")
+        maximum = config["checkers"][state_checker].get("timeout_seconds", 30)
+        grouped["state_batches"] = compile_plan(manifest["state_batches"], grouped["requirements"], cases, maximum)
     return {**grouped, "items": items, "cases": cases, "exclusive_pages": exclusive_pages, "excluded_aliases": excluded_aliases, "excluded": excluded, "excluded_cases": excluded_cases,
             "unmatched_exclusions": absent, "regions": names, "request_sha256": hashlib.sha256(prompt_bytes).hexdigest(),
             "manifest_sha256": manifest_sha256, "bindings": bindings}

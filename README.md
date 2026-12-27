@@ -24,7 +24,7 @@ Gargli checks the screens and behavior Codex or Claude builds against the design
 1. **Frontend design and requirements.** The agent turns the HTML mockup and product brief into a checklist. Check the rendered page against the design at the specified screen sizes, and exercise the interactions and states required by the brief.
 2. **Source implementation.** Run the project's existing tests on the submitted code to verify individual requirements. For example, an invalid login should return HTTP 401 without issuing a session cookie.
 
-The project checker supplies the business expectations and observations. Gargli ties them to the submitted version and decides which items pass, fail or still need evidence. The active agent makes the edit. [Public and project-specific Core capabilities](docs/core-scope.md)
+The project checker supplies the business expectations and observations. Gargli ties them to the submitted version and decides which items pass, fail or still need evidence. The active agent makes the edit. [Core capabilities by release and branch](docs/core-scope.md)
 
 ## Architecture and design patterns
 

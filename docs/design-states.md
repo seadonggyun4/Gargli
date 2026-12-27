@@ -2,6 +2,10 @@
 
 A requirement such as `FORM-01` may cover a form at rest and its confirmation dialog during keyboard use. Register both observations under `FORM-01` to count the requirement once. The report retains each state's result so an agent can identify the missing observation or the specific difference to repair.
 
+If a state has its own frozen HTML file, its parent can also own the mandatory whole-page comparison. If the full checklist exceeds one checker's time limit, split the observations across bounded calls in the same submission. [Whole-page ownership](design-surface-ownership.md) · [State batches and reservation](design-state-batches.md)
+
+When a reviewed control has a different accessible name in the product, the manifest can specify both names and the expected keyboard outcome. The screen keeps its original pixel threshold. [Verify specific controls](design-reviewed-controls.md)
+
 ## Register the requirement
 
 Add the request, original HTML, manifest and collector code to the reviewed baseline. Include the built page and its assets in the target inventory. In the existing operator configuration, select the local collector. The Python executable in this example must have the matching Gargli and [Chromium environment](mcp.md#enable-chromium-design-comparisons) installed.
@@ -105,7 +109,7 @@ print(json.dumps({"cases": [
 
 For marginal screen differences, the stability check can use an independent reference and current pair from fresh contexts. Pass both observations as `repeat_reference` and `repeat_current` in the same `record_state` call. When the scorer needs an independent repeat and the collector has none, the state remains unverified.
 
-The collector is operator-reviewed code running with its local account's permissions. For a loopback service, the collector must establish the registered build and fixture that served each side, restrict page traffic to approved sources, and use the project's normal authentication and TLS checks. Keep secrets out of stdout, snapshots and manifests. The per-invocation nonce, source and packet hashes let Core reject evidence from another submission. They do not authenticate a service or constrain the collector's operating-system permissions. A deployed endpoint uses the [external deployment protocol](design-scope.md#check-the-same-design-on-a-deployment). Grouped local evidence does not establish an external deployment result.
+The collector is operator-reviewed code running with its local account's permissions. For a loopback service, the collector must establish the registered build and fixture that served each side, restrict page traffic to approved sources, and use the project's normal authentication and TLS checks. Keep secrets out of stdout, snapshots and manifests. The per-invocation nonce, source and packet hashes let Core reject evidence from another submission. They do not authenticate a service or constrain the collector's operating-system permissions. A deployment with grouped states uses a component set to attribute the live responses for each child. Existing single-service bindings remain available for ungrouped design cases. [Verify required states on a deployed service](design-deployed-states.md) · [Verify ungrouped design cases](design-scope.md#check-the-same-design-on-a-deployment)
 
 ## Interpret a parent result
 

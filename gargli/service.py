@@ -2,12 +2,13 @@
 from collections import defaultdict
 from contextlib import nullcontext
 from datetime import datetime, timezone
+import hashlib
 import os
 import tempfile
 import time
 from pathlib import Path
 
-from . import checkpoints, design_inventory, design_previews, design_runner, design_scope, guidance, inputs, layout, progress, relocation
+from . import checkpoints, design_components, design_inventory, design_previews, design_runner, design_scope, guidance, inputs, layout, progress, relocation
 from . import repair_observation
 from .adapters import ADAPTER_VERSION, CHECKER_FAULT_CODES, FORMATS, run_checker
 from .history import History, HistoryError
@@ -111,15 +112,41 @@ class Service:
         }
         if "design" in self.config:
             criteria["design_adapter_version"] = 1
+            vector_design = (self.external_design_checker is not None and
+                             "component_set" in self.specs[self.external_design_checker].get("service_binding", {}))
             criteria["design_runtime"] = design_runner.runtime_identity(
-                external=self.external_design_checker is not None, states=self.state_checker is not None)
+                external=self.external_design_checker is not None,
+                states=self.state_checker is not None or vector_design)
+            if "in_app_host" in self.config["design"]:
+                package = Path(__file__).parent
+                criteria["in_app_host_runtime"] = {
+                    module: hashlib.sha256((package / (module + ".py")).read_bytes()).hexdigest()
+                    for module in ("in_app_host", "in_app_relay")
+                }
+                verifier = Path("/usr/bin/ssh-keygen")
+                if not verifier.is_file():
+                    raise ValueError("In-app host verification requires /usr/bin/ssh-keygen.")
+                criteria["in_app_host_runtime"]["ssh-keygen"] = hashlib.sha256(verifier.read_bytes()).hexdigest()
         # An older contract could name this format while it was still unsupported.
         # Enabling its execution requires a new registration under explicit review.
         if any(spec["format"] == "playwright-browser" for spec in self.specs.values()):
             criteria["browser_adapter_version"] = 1
         bindings = [spec["service_binding"] for spec in self.specs.values() if "service_binding" in spec]
         if bindings:
-            if any("deployment_kind" in binding for binding in bindings):
+            if any(binding.get("component_set", {}).get("purpose") == design_components.WORKFLOW
+                   for binding in bindings):
+                criteria["service_binding_version"] = 6
+                package = Path(__file__).parent
+                criteria["business_workflow_runtime"] = {
+                    name: hashlib.sha256((package / (name + ".py")).read_bytes()).hexdigest()
+                    for name in ("business_workflow", "business_evidence", "business_live",
+                                 "design_components", "design_state_service", "design_live")
+                }
+            elif any(design_components.business_cases(spec) for spec in self.specs.values()):
+                criteria["service_binding_version"] = 5
+            elif any("component_set" in binding for binding in bindings):
+                criteria["service_binding_version"] = 4
+            elif any("deployment_kind" in binding for binding in bindings):
                 criteria["service_binding_version"] = 3
             elif any("environment" in binding for binding in bindings):
                 criteria["service_binding_version"] = 2
@@ -195,12 +222,26 @@ class Service:
                 if baseline != criteria["baseline"]:
                     raise ValueError("Design inputs changed during registration")
                 scope = design_scope.compile_scope(Path(stage).resolve(strict=True), self.config)
+            if "in_app_host" in scope:
+                frozen["in_app_host"] = scope["in_app_host"]
             groups = scope.get("requirements", [])
             if groups:
                 ids = {group["id"] for group in groups}
                 if any(item["id"] in ids for item in contract["items"]):
                     raise ValueError("A caller checklist item duplicates a generated design requirement")
                 frozen["design_requirements"] = groups
+                if (any("print_identity" in s for group in groups for s in group["states"])
+                        or any(side.get("outcome", {}).get("kind") == "print_job"
+                               for case in scope["cases"] for control in case.get("control_contracts", ())
+                               for side in (control["reference"], control["target"]))):
+                    from . import control_print
+
+                    tools = control_print.tools_identity()
+                    if not all(tools.values()):
+                        raise ValueError("Native print job review requires pdfinfo, pdftotext and pdftoppm.")
+                    frozen["print_tools"] = tools
+                if "state_batches" in scope:
+                    frozen["design_state_batches"] = scope["state_batches"]
             accepted, suppressed = [], []
             for item in contract["items"]:
                 exclusion = design_scope.excluded_item(item, scope)
@@ -219,9 +260,23 @@ class Service:
             }
             if self.external_design_checker:
                 frozen["design_scope"]["external_checker"] = self.external_design_checker
+                definition = self.specs[self.external_design_checker]["service_binding"].get("component_set")
+                if definition and set(definition["required_routes"]) != {c["id"] for c in scope["cases"]}:
+                    raise ValueError("Review required component routes for exactly the generated design cases.")
+                if definition:
+                    from . import control_delivery
+
+                    control_delivery.register(scope["cases"], definition)
+                if definition and definition.get("required_requests"):
+                    grouped_ids = {state["case"] for group in groups for state in group["states"]}
+                    if set(definition["required_requests"]) - grouped_ids:
+                        raise ValueError("Request fingerprints require explicitly grouped deployment states.")
             if self.state_checker:
                 frozen["design_scope"]["state_checker"] = self.state_checker
+            if groups:
                 frozen["design_scope"]["requirements"] = groups
+                if "state_batches" in scope:
+                    frozen["design_scope"]["state_batches"] = scope["state_batches"]
             frozen["design_scope"].update(required_items=[item["id"] for item in scope["items"]],
                                           suppressed_items=suppressed)
             if criteria != self._criteria(relocations=selections):
@@ -231,6 +286,7 @@ class Service:
                              "in the project configuration before reporting UI completion")
         elif any("design_region" in item for item in contract["items"]):
             raise ValueError("DESIGN_SOURCE_REQUIRED: design_region requires design inputs")
+        design_components.check_business_items(self.specs, contract["items"])
         inputs.browser_scope(contract["items"], self.config["target"], self.config["baseline"])
         # Reopening a checklist preserves the exact policy version that was reviewed.
         try:
@@ -318,6 +374,11 @@ class Service:
 
     def _current(self, frozen, *, selected_files=None, checker_digests=None, relocations=None):
         try:
+            if "print_tools" in frozen:
+                from . import control_print
+
+                if control_print.tools_identity() != frozen["print_tools"]:
+                    return None, "CHECKER_CHANGE_REVIEW_REQUIRED"
             if relocations is None:
                 relocations = self.history.executable_relocations(self.task, inputs.digest(frozen))
             if (inputs.digest(inputs.load(self.path)) != frozen["criteria"]["config"]
@@ -413,15 +474,16 @@ class Service:
             unsupported[item["id"]] = code
         return cases, unsupported
 
-    def _reservation(self, cases):
-        calls = len(cases)
-        seconds = 0
+    def _reservation(self, cases, frozen):
+        from .design_batches import reservation
+        selected = frozen.get("design_scope", {})
+        checker = selected.get("state_checker") or selected.get("external_checker")
+        calls = seconds = 0
         for key in cases:
-            spec = self.specs[key]
-            seconds += spec.get("timeout_seconds", 30)
-            if "service_binding" in spec:
-                calls += 2
-                seconds += 2 * spec["service_binding"]["probe_timeout_seconds"]
+            plan = frozen.get("design_state_batches") if key == checker else None
+            n, duration = reservation(plan, self.specs[key])
+            calls += n
+            seconds += duration
         return calls, seconds
 
     def _time_budget(self, signature, frozen, issue, *, include_changes=False):
@@ -431,7 +493,7 @@ class Service:
         if issue:
             return {**budget, "required_calls": None, "required_seconds": None, "shortfall_seconds": None}
         cases, _ = self._plan(frozen)
-        calls, required = self._reservation(cases)
+        calls, required = self._reservation(cases, frozen)
         return {**budget, "required_calls": calls, "required_seconds": required,
                 "shortfall_seconds": max(0, required - budget["remaining_seconds"])}
 
@@ -449,7 +511,7 @@ class Service:
             return self._refusal("STALE", "TARGET_CHANGED")
         cases, unsupported = self._plan(frozen)
         # The contract already binds environment, commands, baselines and runner bytes.
-        calls, seconds = self._reservation(cases)
+        calls, seconds = self._reservation(cases, frozen)
         recovery_parent = None
         previous = self.history.latest(self.task, head)
         if previous and (previous.get("result") or {}).get("snapshot_recovery_allowed") is True:
@@ -502,6 +564,8 @@ class Service:
                 options = {"browser_cases": selected, "browser_hashes": hashes}
             elif "service_binding" in spec:
                 options = {"service_snapshot": target, "service_guard": service_guard}
+                if design_components.business_cases(spec) is not None:
+                    options.update(service_contract=head, service_run=run["run_id"])
             checker_digest = {key: None}
             observed_target, issue = self._current(frozen, selected_files=hashes, checker_digests=checker_digest,
                                                    relocations=relocations)
@@ -519,16 +583,35 @@ class Service:
                 try:
                     with (relocation.staged(record, self.root) if record else nullcontext(binary)) as executable:
                         selected_spec = {**spec, "argv": [executable, *spec["argv"][1:]]}
-                        if key == self.state_checker:
+                        grouped_remote = key == external_design_checker and bool(frozen.get("design_requirements"))
+                        if (key == self.state_checker or grouped_remote) and frozen.get("design_state_batches"):
+                            from .design_batches import execute
+                            reports[key] = execute(self.root, self.config, frozen, selected_spec, target, head,
+                                                   run["run_id"], service_guard, run_checker, options,
+                                                   request_id=request)
+                        elif key == self.state_checker or grouped_remote:
                             from . import design_states
+                            groups = frozen["design_requirements"]
+                            state_cases = frozen["design_cases"]
+                            binding_args = {}
+                            if "in_app_host" in frozen:
+                                binding_args.update(authority=frozen["in_app_host"], request_id=request,
+                                                    run_id=run["run_id"])
+                            if grouped_remote:
+                                binding_args["service_binding"] = selected_spec["service_binding"]
+                                # Preserve the original raw checker key and official design:<id> row for ungrouped screens.
+                                parent_ids = {group["id"] for group in groups}
+                                groups = [*groups, *({"id": name, "states": [{"case": name, "kind": "screen"}]}
+                                                     for name in selected if name not in parent_ids)]
+                                state_cases = [{**case, "state": case.get("state", "initial")} for case in state_cases]
                             try:
                                 with design_states.invocation(
                                     self.root, self.config["baseline"], self.config["target"],
                                     frozen["criteria"]["baseline"], target, head,
-                                    frozen["design_requirements"], frozen["design_cases"],
+                                    groups, state_cases, **binding_args,
                                 ) as state_request:
                                     reports[key] = run_checker(selected_spec, list(selected), self.root,
-                                                               state_invocation=state_request)
+                                                               state_invocation=state_request, **options)
                             except (ValueError, OSError):
                                 reason = "DESIGN_STATES_NOT_OBSERVED"
                                 reports[key] = {
@@ -541,7 +624,8 @@ class Service:
                             from . import design_external
                             try:
                                 with design_external.invocation(self.root, self.config["baseline"],
-                                        frozen["criteria"]["baseline"], frozen["design_cases"]) as invocation:
+                                        frozen["criteria"]["baseline"], frozen["design_cases"],
+                                        component_set=selected_spec["service_binding"].get("component_set")) as invocation:
                                     reports[key] = run_checker(selected_spec, list(selected), self.root,
                                         preview_budget=preview_budget, layout_budget=layout_budget,
                                         design_invocation=invocation, **options)

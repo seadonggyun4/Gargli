@@ -96,6 +96,8 @@ Include `design.json` and the original brief in the baseline and select `"design
 
 Register the initial page with `body` on both case selectors for each required route and viewport. This captures the whole declared content root, including content beyond the visible viewport, subject to capture bounds. Dialog or component cases can reuse that surface with their own case selectors and actions. Review all in-scope siblings before choosing the root. Unexpected visible content outside the root, a missing host, an ambiguous root or a host that paints into the measured pixels can make the observation unverified. Inspect these findings before revising the registered scope.
 
+A preserved CMS skip link may sit above the viewport until it receives keyboard focus. Gargli captures the business pixels in the original state, temporarily suppresses only the reviewed hosts’ opacity, and compares the original crop again after restoring their paint. An idle CSS declaration such as `transition: all .5s` does not make an off-screen link fail. A focused link that intercepts input, a shadow that reaches the content, an active host opacity transition or an unstable crop leaves the screen unverified. The probe preserves the page’s authored transition and current focus.
+
 A standalone print reference can use `body` as its content root to include the toolbar, page controls and document. If the reference contains neither host element and the hosted target contains both, its case can use the following `content_surface` value. Confirm each absence against the original DOM in the registered state. A declared absence requires zero selector matches, including hidden elements. Each region can be absent on only one side. By default, each preserved region must have visible matches on both sides.
 
 ```json
@@ -156,6 +158,27 @@ Core checks the before/after probes, per-response evidence and frozen case, then
 To change an existing deployment contract, review the new config with `revise CHECKLIST --previous DIGEST --reason TEXT`, then use `preflight`, `snapshot`, and the ordinary submit/status flow. Confirm that the generated design-ID list matches the local list and that each ID belongs to just the deployment checker. The existing history and accounting remain in force. [External deployment protocol](qa.md#verify-an-external-deployment)
 
 The live helper supports a single document and finite, attributable HTTP(S) responses. Nested frames, WebSockets and event streams need a dedicated observation contract. A shared hosting shell or independently served asset whose provenance the checker cannot establish leaves the affected case unverified.
+
+### Verify independently deployed services on one screen
+
+A CMS document, a static application bundle and an API container can each have a different release identity. An operator can freeze a **component set** on the external design checker. The same generated design case then records the identities of the responses used to render it.
+
+| Selection in `service_binding` | What to record |
+|---|---|
+| `environment`, `probe_timeout_seconds` | The common deployment environment and identity-probe timeout. |
+| `component_set.target_snapshot` and `members` | The submitted target inventory digest and the independently reviewed identities of 2–6 distinct services. Include each member's `service`, `environment`, `snapshot` and `deployment`. For Compose include the observed `deployment_kind` and `instance`. |
+| `component_set.routes` | Named rules with one exact HTTP(S) `origin`, `path`, Chromium `resource_types` entry and `member`. Distinguish the top-level document from a fetch to the same pathname. |
+| `component_set.required_routes` | For every original design case ID, select the routes required for that case. Include its active document and a response from a member bound to the submitted target inventory. |
+
+During each pre- and post-check identity probe, read the actual deployment records and return `{"component_identities": {<member>: <observed identity>, ...}}`. For the browser check, use the same `capture_case` interface above. For each material response, the project callback verifies its existing trusted receipt for that URL, status and body, then returns `service_identity`, `body_sha256` and `receipt_sha256`. Obtain the static deployment identity from its reviewed build/deploy record. For Compose, check the running image and instance using the existing read-only container observation and attribute the actual API response to that instance. The CMS needs its own evidence for the served document. Configuration values or copied identity headers cannot establish that the server delivered those bytes. [Deployment binding](qa.md#verify-an-external-deployment) · [Compose build and instance observation](compose.md)
+
+Gargli compares Chromium's actual document and dependency bytes against the verified receipts. The official result includes the route, member, source/release identity and URL/body/receipt digests. Store original deployment evidence privately for audit. A missing case response leaves that case `UNVERIFIED`. An absent or changed before/after member identity prevents the checker from certifying the batch. Local reference, pixel, geometry and control rules retain their original thresholds.
+
+This option supports finite identity-encoded HTTP(S) responses with a valid `Content-Length`, up to 8 MiB per response and 64 MiB per case. Compressed or unbounded/chunked responses remain unverified. The reviewed checker can request `Accept-Encoding: identity` if the target supports it. A trusted component must actually serve that representation with verifiable receipts. The [runnable three-component Chromium fixture](../tests/test_component_visual_live.py) illustrates the callback, config and missing-CMS-evidence case using synthetic loopback data. From the repository root with the design extra and Chromium installed, run:
+
+```sh
+python -m unittest discover -s tests -p 'test_component_visual_live.py' -v
+```
 
 ## Read a result
 

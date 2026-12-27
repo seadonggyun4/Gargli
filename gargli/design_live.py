@@ -38,6 +38,28 @@ def _http_origin(url):
     return urlunsplit((parts.scheme, parts.netloc, "", "", ""))
 
 
+
+def _component_witness(response, routes, verify, base, remaining_bytes):
+    from . import design_components, inputs
+
+    key = design_components.route_digest(response.url)
+    route = design_components.match(routes, key, base["resource_type"])
+    length = response.headers.get("content-length", "")
+    encoding = response.headers.get("content-encoding", "identity")
+    if (not isinstance(encoding, str) or encoding.lower() != "identity" or not isinstance(length, str)
+            or not length.isascii() or not length.isdigit() or len(length) > 9
+            or int(length) > min(design_browser.MAX_ASSET, remaining_bytes)):
+        raise ValueError("A bounded response body is required for its component receipt.")
+    actual = verify(response)
+    inputs.fields(actual, ("service_identity", "body_sha256", "receipt_sha256"))
+    body = response.body()
+    if (not isinstance(body, bytes) or len(body) != int(length)
+            or hashlib.sha256(body).hexdigest() != actual["body_sha256"]
+            or not design_components.digest(actual["receipt_sha256"])):
+        raise ValueError("Component response bytes differ from their authenticated receipt.")
+    return ({**base, **actual, "route": route, "member": routes[route]["member"], "route_sha256": key}, len(body))
+
+
 def capture_case(request, case_id, page, *, open_case, identity_from_response,
                  route_aliases=None, probe_toggles=False):
     """Collect one case on a fresh page in a trusted, optionally authenticated Chromium context.
@@ -124,17 +146,26 @@ def capture_case(request, case_id, page, *, open_case, identity_from_response,
             if len(selected) > 64:
                 raise ValueError("Too many attributable responses for this observation.")
             witnesses = []
+            remaining_response_bytes = 64 * 1024 * 1024
             for response in selected:
                 if (response not in responses[start:] or response.from_service_worker
                         or response.frame != page.main_frame or not 200 <= response.status < 300):
                     raise ValueError("Selected evidence is not a successful response for this live document.")
                 _http_origin(response.url)
-                witnesses.append({"url_sha256": hashlib.sha256(response.url.encode()).hexdigest(),
-                                  "status": response.status, "resource_type": response.request.resource_type,
-                                  "service_identity": identity_from_response(response)})
-            identity = witnesses[0]["service_identity"]
-            if not isinstance(identity, dict) or any(w["service_identity"] != identity for w in witnesses):
-                raise ValueError("Deployment identities differ between the selected responses.")
+                base = {"url_sha256": hashlib.sha256(response.url.encode()).hexdigest(),
+                        "status": response.status, "resource_type": response.request.resource_type}
+                if "component_routes" in request:
+                    witness, size = _component_witness(response, request["component_routes"], identity_from_response,
+                                                       base, remaining_response_bytes)
+                    witnesses.append(witness)
+                    remaining_response_bytes -= size
+                else:
+                    witnesses.append({**base, "service_identity": identity_from_response(response)})
+            identity = None
+            if "component_routes" not in request:
+                identity = witnesses[0]["service_identity"]
+                if not isinstance(identity, dict) or any(w["service_identity"] != identity for w in witnesses):
+                    raise ValueError("Deployment identities differ between the selected responses.")
             return design_external.record(
                 request, case_id, reference, target, service_identity=identity, response_evidence=witnesses,
                 document_url_sha256=hashlib.sha256(documents[-1].url.encode()).hexdigest(),

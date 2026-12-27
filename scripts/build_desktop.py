@@ -8,8 +8,9 @@ from tempfile import NamedTemporaryFile
 from zipfile import ZipFile, ZipInfo
 
 ROOT = Path(__file__).resolve().parents[1]
-MODULES = ("__init__", "__main__", "adapters", "browser", "checkpoints", "codex_hook", "compose", "deployment",
-           "design_axes", "design_browser", "design_content", "design_controls", "design_external", "design_live", "design_inventory", "design_previews", "design_runner", "design_scope", "design_stability", "design_states", "design_styles", "design_surfaces", "design_toggles", "design_worker", "guidance", "history", "inputs",
+MODULES = ("__init__", "__main__", "adapters", "browser", "business_evidence", "business_live", "business_workflow",
+           "checkpoints", "codex_hook", "compose", "control_delivery", "control_effects", "control_form_browser", "control_forms", "control_navigation", "control_print", "deployment", "design_batches",
+           "design_axes", "design_browser", "design_content", "design_components", "design_controls", "design_external", "design_live", "design_inventory", "design_previews", "design_reviewed_controls", "design_runner", "design_scope", "design_stability", "design_state_service", "design_states", "design_styles", "design_surfaces", "design_toggles", "design_worker", "guidance", "history", "in_app_host", "in_app_observations", "in_app_pixels", "in_app_relay", "inputs",
            "layout", "mcp", "mcp_tools", "png", "preflight", "progress", "relocation", "repair_crops", "repair_observation", "repair_priority", "service", "visual")
 SOURCES = {
     "manifest.json": "packaging/desktop/manifest.json",
@@ -27,8 +28,8 @@ SOURCES = {
 def build(output_dir):
     manifest = json.loads((ROOT / SOURCES["manifest.json"]).read_bytes())
     version = manifest["version"]
-    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
-        raise ValueError("Expected a numeric Gargli release version")
+    if not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:\+[a-z0-9]+(?:\.[a-z0-9]+)*)?", version):
+        raise ValueError("Expected a numeric Gargli version with optional local build metadata")
     output_dir.mkdir(parents=True, exist_ok=True)
     destination = output_dir / f"gargli-{version}.mcpb"
     with NamedTemporaryFile(dir=output_dir, delete=False) as temp:

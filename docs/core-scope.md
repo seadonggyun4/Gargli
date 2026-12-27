@@ -16,9 +16,9 @@ The latest public release as of December 7, 2026 is [0.11.0](https://github.com/
 | 0.9–0.10 | Connect the original brief and permitted HTML mockups to register required screens even when the functional checklist omits them. Exclude areas assigned to the CMS and compare pixels, layout and controls in the retained content. Reuse the same screen IDs and tolerances on a deployment. A required screen mismatch blocks an overall pass even when every functional check passes. [Design and CMS scope](design-scope.md) |
 | 0.11.0 | Group several required **local** observations under one requirement ID, such as the initial screen, the state reached by keyboard and the A4 output. Every state must match. Missing evidence leaves the requirement `UNVERIFIED`, with measured differences in other states retained in the details. [Multi-state verdicts](design-states.md#interpret-a-parent-result) |
 
-## Additional capabilities verified in a project-specific build
+## Additional capabilities on main
 
-Twelve commits after the public release, the project-specific installation reached `0.11.7+iab.4`. The table below describes that installation. The preceding table covers what the public catalog ships.
+The table above lists the catalog releases.
 
 | Area | What was added |
 | --- | --- |
@@ -27,7 +27,7 @@ Twelve commits after the public release, the project-specific installation reach
 | Printing | Set independent pixel tolerances for the preview and the PDF issued by its print key. Check the actual print job, page count, record identifiers and page order. |
 | In-app evidence | Isolated tests verified a consumer for host-signed evidence, lossless PNGs and original print-job PDFs bound to a request, state and tab. The observed in-app screenshots were JPEG. Delivery of a signed PNG and a PDF issued by the same key action remains unverified on the actual host. |
 
-The project-specific installation passed **48 selected regression tests** covering Core and its evidence handling. A product's own verdict comes from its official project run.
+[State batches](design-state-batches.md) · [Service evidence](business-components.md) · [Control outcomes](reviewed-workflow-controls.md) · [Print identities](print-identities.md) · [In-app evidence](in-app-host-evidence.md)
 
 ## Where a new requirement belongs
 

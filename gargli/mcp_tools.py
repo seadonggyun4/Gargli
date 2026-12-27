@@ -2,7 +2,7 @@
 import re
 from pathlib import Path
 
-from . import inputs
+from . import inputs, in_app_observations, in_app_pixels
 from .preflight import inspect_readiness
 from .service import Service
 
@@ -74,10 +74,50 @@ TOOLS = [
 ]
 
 
+_OBSERVATION_ID = {"type": "string", "minLength": 1, "maxLength": 128}
+_PNG = {"type": "string", "minLength": 1, "maxLength": in_app_pixels.MAX_ENCODED}
+_OBSERVATION = _object({
+    "item_id": _OBSERVATION_ID, "state": _OBSERVATION_ID,
+    "kind": {"enum": ["visible_value", "focus", "key_result", "pixel_sample", "print_job", "deployment_response"]},
+    "observed": {"type": "string", "minLength": 1, "maxLength": 512},
+    "interaction": _object({
+        "key": {"type": "string", "minLength": 1, "maxLength": 32},
+        "before": {"type": "string", "minLength": 1, "maxLength": 256},
+        "after": {"type": "string", "minLength": 1, "maxLength": 256},
+    }, ("key", "before", "after")),
+    "capture_sha256": _DIGEST,
+    "pixel_pair": _object({"reference_png": _PNG, "target_png": _PNG}, ("reference_png", "target_png")),
+}, ("item_id", "state", "kind", "observed"))
+IN_APP_TOOLS = [
+    {**TOOLS[0], "description": "Register the checklist for an operator-selected project. "
+                                "Returns the local observation context; no checkers are run."},
+    {
+        "name": "gargli_observe",
+        "description": "Record supplemental observations from the Codex in-app browser. Read status "
+                       "before observing. Bind every batch to that contract, snapshot and request ID. "
+                       "Use only synthetic values. A pixel_sample may include one pair of lossless PNGs "
+                       "per batch for exact RGBA comparison. Notes and submitted images carry no host "
+                       "attestation. The operation never runs checkers, spends budget or awards a PASS.",
+        "inputSchema": _object({"contract": _DIGEST, "snapshot": _DIGEST, "request_id": _OBSERVATION_ID,
+                                "batch_id": _OBSERVATION_ID, "observations": {"type": "array", "minItems": 1,
+                                "maxItems": 32, "items": _OBSERVATION}},
+                               ("contract", "snapshot", "request_id", "observations")),
+    },
+    {
+        "name": "gargli_status", "description": "Read the current observation context or previously "
+                  "recorded in-app batches. For a specific batch use both IDs. Reports no formal verdict.",
+        "inputSchema": _object({"observation_request_id": _OBSERVATION_ID, "observation_batch_id": _OBSERVATION_ID}),
+        "annotations": {"readOnlyHint": True},
+    },
+]
+
+
 class ToolSession:
     """Bind to the operator-selected configuration for this stdio connection."""
 
-    def __init__(self, config_path):
+    def __init__(self, config_path, *, in_app_only=False):
+        self.in_app_only = in_app_only
+        self.tools = IN_APP_TOOLS if in_app_only else TOOLS
         self.path = Path(config_path).absolute()
         config, self.root, _ = inputs.settings(self.path)
         self.config_digest = inputs.digest(config)
@@ -108,12 +148,27 @@ class ToolSession:
         return None
 
     def call(self, name, arguments):
+        if self.in_app_only:
+            if name == "gargli_status":
+                inputs.fields(arguments, (), ("observation_request_id", "observation_batch_id"))
+                service = self._service(readonly=True)
+                if not arguments:
+                    return in_app_observations.context(service)
+                if "observation_request_id" not in arguments:
+                    raise ValueError("A batch lookup requires observation_request_id.")
+                return in_app_observations.lookup(service, arguments["observation_request_id"],
+                                                  batch_id=arguments.get("observation_batch_id"))
+            if name == "gargli_observe":
+                inputs.fields(arguments, ("contract", "snapshot", "request_id", "observations"), ("batch_id",))
+                return in_app_observations.append(self._service(readonly=False), **arguments)
+            if name != "gargli_register":
+                raise ValueError("This in-app connection only records observations; official submission is disabled.")
         if name == "gargli_register":
             inputs.fields(arguments, ("checklist",))
             checklist = inputs.checklist(arguments["checklist"])
             service = self._service(readonly=False)
             registered = service.register(checklist)
-            snapshot = service.snapshot()
+            snapshot = in_app_observations.context(service) if self.in_app_only else service.snapshot()
             if snapshot["contract"] != registered["contract"]:
                 raise ValueError("contract changed during registration")
             return {**registered, **snapshot}

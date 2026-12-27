@@ -16,7 +16,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import layout, visual
+from . import business_evidence, design_components, layout, visual
 from .png import ComparisonBudget
 from .browser import PIXEL_METRIC, browser_result
 
@@ -62,20 +62,25 @@ def validate_checker(spec):
         raise ValueError("requested-v1 case selection requires a local cases-json checker")
     if "service_binding" in spec:
         binding = spec["service_binding"]
-        if (spec.get("target_mode") != "external-service" or spec["format"] != "cases-json"
-                or not isinstance(binding, dict)
-                or not {"service", "deployment", "probe_timeout_seconds"} <= binding.keys()):
-            raise ValueError("service_binding requires a cases-json external-service checker and exact identity fields")
-        optional = binding.keys() - {"service", "deployment", "probe_timeout_seconds"}
-        if optional not in (set(), {"environment"}, {"environment", "deployment_kind", "instance"}):
-            raise ValueError("Compose service_binding needs environment, deployment_kind and instance together")
-        if "deployment_kind" in binding and (binding["deployment_kind"] != COMPOSE_IMAGE_KIND
-                                              or not _matches(SHA256, binding["instance"])):
-            raise ValueError("Compose service_binding needs docker-compose-image-config and an instance SHA-256")
-        if not _matches(SERVICE_NAME, binding["service"]) or not _matches(SHA256, binding["deployment"]):
-            raise ValueError("service_binding needs a service identifier and an immutable lowercase SHA-256 deployment")
-        if "environment" in binding and not _matches(SERVICE_NAME, binding["environment"]):
-            raise ValueError("service_binding needs a bounded environment identifier")
+        if isinstance(binding, dict) and "component_set" in binding:
+            if spec.get("target_mode") != "external-service" or spec["format"] != "cases-json":
+                raise ValueError("A component set requires an external cases-json design checker.")
+            design_components.validate(binding)
+        else:
+            if (spec.get("target_mode") != "external-service" or spec["format"] != "cases-json"
+                    or not isinstance(binding, dict)
+                    or not {"service", "deployment", "probe_timeout_seconds"} <= binding.keys()):
+                raise ValueError("service_binding requires a cases-json external-service checker and exact identity fields")
+            optional = binding.keys() - {"service", "deployment", "probe_timeout_seconds"}
+            if optional not in (set(), {"environment"}, {"environment", "deployment_kind", "instance"}):
+                raise ValueError("Compose service_binding needs environment, deployment_kind and instance together")
+            if "deployment_kind" in binding and (binding["deployment_kind"] != COMPOSE_IMAGE_KIND
+                                                  or not _matches(SHA256, binding["instance"])):
+                raise ValueError("Compose service_binding needs docker-compose-image-config and an instance SHA-256")
+            if not _matches(SERVICE_NAME, binding["service"]) or not _matches(SHA256, binding["deployment"]):
+                raise ValueError("service_binding needs a service identifier and an immutable lowercase SHA-256 deployment")
+            if "environment" in binding and not _matches(SERVICE_NAME, binding["environment"]):
+                raise ValueError("service_binding needs a bounded environment identifier")
         timeout = binding["probe_timeout_seconds"]
         if type(timeout) is not int or not 1 <= timeout <= 30:
             raise ValueError("probe_timeout_seconds must be an integer between 1 and 30")
@@ -135,7 +140,7 @@ def _stop_group(child):
     return True
 
 
-def _execute(spec, root, buffers, *, phase=None, browser_cache=None, requested_cases=None, design_request=None, state_request=None):
+def _execute(spec, root, buffers, *, phase=None, browser_cache=None, requested_cases=None, design_request=None, state_request=None, business_request=None):
     if os.name != "posix":
         return None, "UNSUPPORTED_PLATFORM"
     env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "TMPDIR") if k in os.environ}
@@ -147,6 +152,8 @@ def _execute(spec, root, buffers, *, phase=None, browser_cache=None, requested_c
         env["GARGLI_DESIGN_REQUEST"] = str(design_request)
     if state_request is not None:
         env["GARGLI_DESIGN_STATE_REQUEST"] = str(state_request)
+    if business_request is not None:
+        env["GARGLI_BUSINESS_REQUEST"] = str(business_request)
     if phase is not None:
         env["GARGLI_SERVICE_PHASE"] = phase
     is_probe = phase == "identity"
@@ -187,6 +194,8 @@ def _parse_report(data):
 
 def expected_service_identity(binding, snapshot):
     """Project only identity fields from a validated binding and the submitted inventory."""
+    if "component_set" in binding:
+        return design_components.expected(binding, snapshot)
     identity = {"service": binding["service"], "deployment": binding["deployment"], "snapshot": snapshot}
     for key in ("environment", "deployment_kind", "instance"):
         if key in binding:
@@ -216,6 +225,8 @@ def _identity_observation(value, expected):
 
 def _binding_issue(expected, observation, *, after=False):
     reason = observation["reason"]
+    if expected.get("kind") == design_components.KIND:
+        return None if reason == "VERIFIED" else design_components.issue(expected, observation, after)
     if reason == "VERIFIED":
         return None
     if reason != "MISMATCH":
@@ -242,6 +253,14 @@ def _probe_service(spec, root, expected):
         report = _parse_report(buffers["stdout"])
     except (ValueError, RecursionError):
         report = None
+    if expected.get("kind") == design_components.KIND:
+        actual = report.get("component_identities") if isinstance(report, dict) and set(report) == {"component_identities"} else None
+        if (design_components.business_cases(spec) is not None and isinstance(actual, dict)
+                and actual.keys() <= expected["members"].keys()):
+            # The operator may only be able to observe some members. Missing
+            # evidence blocks every case that needs that member individually.
+            actual = {member: actual.get(member) for member in expected["members"]}
+        return design_components.observe(expected, actual)
     if isinstance(report, dict) and set(report) == {"service_observation"} and "deployment_kind" in expected:
         # Daemon observations can detect a replacement without provenance for its
         # source. They cannot authenticate any snapshot, including the expected one.
@@ -255,21 +274,33 @@ def _probe_service(spec, root, expected):
     return _identity_observation(value, expected)
 
 
-def _external_execution(spec, root, snapshot, buffers, guard, *, design_request=None):
+def _external_execution(spec, root, snapshot, buffers, guard, *, design_request=None, state_request=None, requested_cases=None, business=None):
     """A trusted checker observes the actual deployment; expected identity is never sent to it."""
     binding = spec.get("service_binding")
     audit = {"expected": None, "before": None, "after": None}
     if binding is None or not _matches(SHA256, snapshot):
         return None, "SERVICE_SNAPSHOT_UNVERIFIED", audit
+    if "component_set" in binding and ((design_request is None and state_request is None and business is None)
+                                       or binding["component_set"]["target_snapshot"] != snapshot):
+        return None, "SERVICE_SNAPSHOT_MISMATCH", audit
+    if business is not None and not business.bound:
+        return None, "SERVICE_SNAPSHOT_UNVERIFIED", audit
     audit["expected"] = expected = expected_service_identity(binding, snapshot)
     audit["before"] = before = _probe_service(spec, root, expected)
-    if before["reason"] != "VERIFIED":
+    selected = business.select(before) if business is not None else None
+    if (business is not None and not selected) or (business is None and before["reason"] != "VERIFIED"):
         reason = "OUTCOME_UNKNOWN" if before["reason"] == "OUTCOME_UNKNOWN" else _binding_issue(expected, before)
         return None, reason, audit
     issue = guard() if guard else None
     if issue:
         return None, issue, audit
     check_env = {"design_request": design_request} if design_request is not None else {}
+    if state_request is not None:
+        check_env.update(state_request=state_request, requested_cases=requested_cases,
+                         browser_cache=os.environ.get("PLAYWRIGHT_BROWSERS_PATH"))
+    if business is not None:
+        check_env.update(business_request=business.path, requested_cases=selected,
+                         browser_cache=os.environ.get("PLAYWRIGHT_BROWSERS_PATH"))
     exit_code, reason = _execute(spec, root, buffers, phase="check", **check_env)
     if reason == "EXITED":
         issue = guard() if guard else None
@@ -320,7 +351,12 @@ def _case_rows(report, definitions, requested, preview_budget, layout_budget, ex
         seen = row.get("observed")
         unbound = service_issue
         attribution = {}
-        if expected_identity is not None:
+        if expected_identity and expected_identity.get("kind") == design_components.KIND:
+            if (design_batch is None or case not in design_batch.cases or row.get("service_identity") is not None
+                    or "service_observation" in row):
+                unbound = unbound or "SERVICE_SNAPSHOT_UNVERIFIED"
+            attribution = {"component_set_sha256": expected_identity["definition_sha256"]}
+        elif expected_identity is not None:
             value = row.get("service_identity")
             if "deployment_kind" in expected_identity and "service_observation" in row:
                 # Partial daemon observations are probe-only. A mixed report
@@ -434,18 +470,38 @@ def _case(status, code, observed, evidence):
 
 
 def run_checker(spec: dict, cases: list[str], root: Path, *, browser_cases=None, browser_hashes=None,
+                preview_budget=None, layout_budget=None, service_snapshot=None, service_guard=None,
+                design_invocation=None, state_invocation=None, service_contract=None, service_run=None) -> dict:
+    """Project the submitted cases, with a private evidence directory for multi-service business checks."""
+    validate_checker(spec)
+    options = dict(browser_cases=browser_cases, browser_hashes=browser_hashes,
+                   preview_budget=preview_budget, layout_budget=layout_budget,
+                   service_snapshot=service_snapshot, service_guard=service_guard,
+                   design_invocation=design_invocation, state_invocation=state_invocation)
+    binding = spec.get("service_binding", {})
+    if design_components.business_cases(spec) is not None:
+        if design_invocation is not None or state_invocation is not None:
+            raise ValueError("Business evidence cannot fulfill a registered design case.")
+        with business_evidence.invocation(binding, service_snapshot, service_contract,
+                                          service_run, cases) as business:
+            return _run_checker(spec, cases, root, business=business, **options)
+    return _run_checker(spec, cases, root, **options)
+
+
+def _run_checker(spec: dict, cases: list[str], root: Path, *, browser_cases=None, browser_hashes=None, business=None,
                 preview_budget=None, layout_budget=None, service_snapshot=None, service_guard=None, design_invocation=None, state_invocation=None) -> dict:
     """Project selected cases from one invocation, plus its shared execution receipt."""
-    validate_checker(spec)
     if design_invocation is not None and (spec.get("target_mode") != "external-service"
                                          or not spec.get("service_binding")
                                          or set(cases) != design_invocation[1].cases.keys()):
         raise ValueError("The registered external design checker must own the exact generated case set.")
     if state_invocation is not None and (
-        spec.get("target_mode") != "local-process" or spec["format"] != "cases-json"
-        or design_invocation is not None or set(cases) != set(state_invocation[1].groups)
+        spec["format"] != "cases-json" or design_invocation is not None
+        or set(cases) != set(state_invocation[1].groups)
+        or (spec.get("target_mode") == "external-service"
+            and "component_set" not in spec.get("service_binding", {}))
     ):
-        raise ValueError("The local state checker must own the exact generated requirements.")
+        raise ValueError("The state checker must own the reviewed requirements and service bindings.")
     if preview_budget is None:
         preview_budget = visual.PreviewBudget()
     if not cases or len(set(cases)) != len(cases) or not all(isinstance(c, str) and c for c in cases):
@@ -456,8 +512,10 @@ def run_checker(spec: dict, cases: list[str], root: Path, *, browser_cases=None,
     service_audit = None
     if spec.get("target_mode") == "external-service":
         request_path = design_invocation[0] if design_invocation is not None else None
-        exit_code, reason, service_audit = _external_execution(spec, root, service_snapshot, buffers, service_guard,
-                                                               design_request=request_path)
+        state_path = state_invocation[0] if state_invocation is not None else None
+        exit_code, reason, service_audit = _external_execution(
+            spec, root, service_snapshot, buffers, service_guard, design_request=request_path,
+            state_request=state_path, requested_cases=cases, business=business)
     elif state_invocation is not None:
         exit_code, reason = _execute(spec, root, buffers, requested_cases=cases, state_request=state_invocation[0],
                                      browser_cache=os.environ.get("PLAYWRIGHT_BROWSERS_PATH"))
@@ -484,16 +542,37 @@ def run_checker(spec: dict, cases: list[str], root: Path, *, browser_cases=None,
         receipt[f"{name}_bytes_captured"] = len(data)
     evidence = f"stdout:sha256:{receipt['stdout_sha256']}"
     selected = {}
+    if business is not None:
+        if reason != "EXITED":
+            selected = {case:business_evidence.unverified(reason) for case in cases}
+        else:
+            try:
+                selected = business.score(_parse_report(buffers["stdout"]), service_audit, exit_code=exit_code)
+            except (UnicodeError, ValueError, RecursionError):
+                receipt["reason"] = "INVALID_REPORT"
+                selected = {case:business_evidence.unverified("INVALID_REPORT") for case in cases}
+        return {"cases":selected, "receipt":receipt}
     if state_invocation is not None:
         if reason == "EXITED" and exit_code == 0:
             try:
                 parsed = _parse_report(buffers["stdout"])
-                selected = state_invocation[1].score(parsed, cases)
+                if service_audit is None:
+                    selected = state_invocation[1].score(parsed, cases)
+                else:
+                    selected = state_invocation[1].score(parsed, cases, service_audit=service_audit)
             except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError):
                 receipt["reason"] = "INVALID_REPORT"
-        missing = _case("UNVERIFIED", "DESIGN_STATES_NOT_OBSERVED",
-                        "The required state observations could not be verified.", "")
-        return {"cases": {key: selected.get(key, missing) for key in cases}, "receipt": receipt}
+        for key in cases:
+            if key in selected:
+                continue
+            issue = receipt["reason"] if reason != "EXITED" or service_issue else "DESIGN_STATES_NOT_OBSERVED"
+            row = _case("UNVERIFIED", issue, "The required state observations could not be verified.", "")
+            row["state_results"] = [
+                {"case": state["case"], "kind": state["kind"], "status": "UNVERIFIED", "code": issue}
+                for state in state_invocation[1].groups[key]["states"]
+            ]
+            selected[key] = row
+        return {"cases": selected, "receipt": receipt}
     if reason == "EXITED":
         try:
             report = _parse_report(buffers["stdout"])

@@ -143,6 +143,7 @@ def inventory(root, paths, *, selected_files=None, copy_to=None):
 
 def settings(path):
     from .adapters import validate_checker
+    from . import design_components
 
     config = load(path)
     fields(config, ("task", "root", "target", "baseline", "environment", "checkers"), ("repair", "preflight", "design", "project_scope"))
@@ -197,6 +198,16 @@ def settings(path):
                 or spec.get("service_binding", {}).get("environment") != config["environment"]):
             raise ValueError("design.external_checker requires a configured cases-json external-service "
                              "checker with a service_binding for this environment")
+    for key, spec in specs.items():
+        binding = spec.get("service_binding", {})
+        if "component_set" not in binding:
+            continue
+        selected_design = isinstance(design, dict) and design.get("external_checker") == key
+        if design_components.business_cases(spec):
+            if selected_design or binding["environment"] != config["environment"]:
+                raise ValueError("Business component sets need their own checker in the registered environment.")
+        elif not selected_design:
+            raise ValueError("A component set is restricted to the selected deployed design checker.")
     return config, root, specs
 
 

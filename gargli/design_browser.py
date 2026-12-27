@@ -292,6 +292,13 @@ def _measure_page(page, assets, case, side, exclusions, pairs, *, expected_conte
         region = _scope_locator(page, selector)
         if region.count() != 1 or not region.is_visible():
             raise DesignObservationError(f"{side}: business root missing, hidden or ambiguous.")
+    if "required_visible" in case:
+        witness = _visible(page, case["required_visible"][key], side, excluded, assets,
+                           "whole-surface state witness", origin_url)
+        if not region.evaluate("""(root, witness) => root.contains(witness) &&
+                witness.checkVisibility({opacityProperty: true, visibilityProperty: true})""",
+                               witness.element_handle()):
+            raise DesignObservationError(f"{side}: the owning state is not visible inside the observed surface.")
     # Freeze the position frame before locator.screenshot can scroll the document.
     page.evaluate("() => document.fonts.ready")
     position_space, box, origin = region.evaluate("""region => {
@@ -529,6 +536,8 @@ def _difference(reference, target, case, preview_budget, *, promotions=(), promo
                 "viewport": {"width": w, "height": h}, "reference_sha256": b.sha256,
                 "current_sha256": a.sha256, "bbox": diff["bbox"] if diff else None,
                 "patches": diff["patches"] if diff else [], "changed_pixels": changed,
+                "strict_pixels": {"changed": changed + unmatched, "compared": union,
+                                  "exact_match": changed + unmatched == 0},
                 "unmatched_extent_pixels": unmatched, "controls_match": not control_error,
                 "control_comparison": controls,
                 "geometry_within_tolerance": None if geometry_match and not comparable else geometry_match,

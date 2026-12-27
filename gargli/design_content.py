@@ -111,6 +111,78 @@ _PROBE = r"""(region, {selector, kept, removed, whole, checkCoverage}) => {
 }"""
 
 
+# Hold opacity at a single sampled value without changing the computed transition
+# declarations. A stylesheet alone can start (and then reverse) an author transition.
+_PAINT_PROBE = r"""selectors => {
+  const resolve = () => [...new Set(selectors.flatMap(s => [...document.querySelectorAll(s)]))];
+  const nodes = resolve();
+  const focus = document.activeElement;
+  const rect = node => {
+    const {x, y, width, height} = node.getBoundingClientRect();
+    return [x, y, width, height];
+  };
+  const previous = nodes.map(node => ({rect:rect(node), opacity:getComputedStyle(node).opacity}));
+  const effects = [];
+  let sheet;
+  const moving = node => node.getAnimations().some(a =>
+    !effects.includes(a) && (a.pending || a.playState === 'running') &&
+    a.effect?.target === node && a.effect.getKeyframes().some(k => 'opacity' in k));
+  function check(hidden) {
+    const current = resolve();
+    if (document.activeElement !== focus || current.length !== nodes.length ||
+        current.some((node, i) => node !== nodes[i]))
+      return 'reviewed hosts or focus changed during the paint check';
+    for (const [i, node] of nodes.entries()) {
+      if (moving(node)) return 'reviewed host opacity is changing during the paint check';
+      if (rect(node).some((n, k) => n !== previous[i].rect[k]))
+        return 'reviewed host geometry changed during the paint check';
+      if (getComputedStyle(node).opacity !== (hidden ? '0' : previous[i].opacity))
+        return 'reviewed host opacity could not be isolated or restored';
+    }
+    return null;
+  }
+  return {
+    hide() {
+      const issue = check(false);
+      if (issue) return issue;
+      for (const node of nodes) {
+        const animation = new Animation(new KeyframeEffect(node, [{opacity:0}, {opacity:0}],
+            {duration:1, fill:'both'}), document.timeline);
+        effects.push(animation);
+        animation.currentTime = 0;
+      }
+      // An !important opacity can outrank an animation. Preserve the original
+      // stylesheet technique only when it cannot start an opacity transition.
+      if (nodes.some(n => getComputedStyle(n).opacity !== '0')) {
+        const mayTransition = node => {
+          const style = getComputedStyle(node);
+          const durations = style.transitionDuration.split(',').map(parseFloat);
+          const delays = style.transitionDelay.split(',').map(parseFloat);
+          return style.transitionProperty.split(',').some((p, i) =>
+            ['all','opacity'].includes(p.trim()) &&
+            (durations[i % durations.length] > 0 || delays[i % delays.length] > 0));
+        };
+        if (!nodes.some(mayTransition)) {
+          sheet = new CSSStyleSheet();
+          for (const s of selectors) sheet.insertRule(':is('+s+'){opacity:0!important}');
+          document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+        }
+      }
+      return check(true);
+    },
+    checkHidden() { return check(true); },
+    restore() {
+      try {
+        if (sheet) document.adoptedStyleSheets = document.adoptedStyleSheets.filter(s => s !== sheet);
+      } finally {
+        for (const animation of effects) animation.cancel();
+      }
+      return check(false);
+    }
+  };
+}"""
+
+
 def _same_pixels(first, second, width, height):
     if first == second:
         return True
@@ -167,29 +239,33 @@ def capture(page, region, case, side, preserved, removed, is_whole, *, max_pixel
                 raise SurfaceUnavailable('PNG does not cover the complete business surface')
             return data
 
-        data = screenshot()
         if any(before['presence'].values()):
-            # Even disjoint boxes can cast shadows into the retained surface.
-            # Only identical full crops with/without its paint prove no shell
-            # contributed pixels. Opacity preserves geometry; restore in finally.
-            sheet = page.evaluate_handle("""selectors => {
-              const sheet = new CSSStyleSheet();
-              for (const s of selectors) sheet.insertRule(':is('+s+'){opacity:0!important}');
-              document.adoptedStyleSheets=[...document.adoptedStyleSheets,sheet];
-              return sheet;
-            }""", [h["selector"] for h in hosts])
+            # Disjoint boxes can cast shadows. Compare the original crop against
+            # hidden paint and then the restored crop, keeping author layout intact.
+            guard = page.evaluate_handle(_PAINT_PROBE, [h["selector"] for h in hosts])
             try:
+                data = screenshot()
+                issue = guard.evaluate("g => g.hide()")
+                if issue:
+                    raise SurfaceUnavailable(issue)
                 probe = screenshot()
                 hidden = region.evaluate(_PROBE, dict(options, checkCoverage=False))
+                issue = guard.evaluate("g => g.checkHidden()")
+                if issue:
+                    raise SurfaceUnavailable(issue)
                 if ('issue' in hidden or
                         any(hidden[k] != before[k] for k in ('root','region','scroll','viewport','document')) or
                         any(hidden['presence'].values()) or not _same_pixels(data, probe, w, h)):
                     raise SurfaceUnavailable('excluded host overlapped or affected the measured business surface')
             finally:
                 try:
-                    page.evaluate("s => {document.adoptedStyleSheets=document.adoptedStyleSheets.filter(x=>x!==s)}", sheet)
+                    restored = guard.evaluate("g => g.restore()")
                 finally:
-                    sheet.dispose()
+                    guard.dispose()
+            if restored or not _same_pixels(data, screenshot(), w, h):
+                raise SurfaceUnavailable(restored or 'business pixels changed after restoring reviewed host paint')
+        else:
+            data = screenshot()
         if state() != before:
             raise SurfaceUnavailable('business surface moved or changed scope during capture')
     finally:

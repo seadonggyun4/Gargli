@@ -42,6 +42,7 @@ def error_response(request_id, code, message):
 class Connection:
     def __init__(self, tools):
         self.tools = tools
+        self.catalog = getattr(tools, "tools", TOOLS)
         self.phase = "new"
 
     def handle(self, message):
@@ -85,7 +86,11 @@ class Connection:
                 "protocolVersion": version if version in PROTOCOL_VERSIONS else PROTOCOL_VERSIONS[0],
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "gargli", "version": __version__},
-                "instructions": INSTRUCTIONS,
+                "instructions": ("Use the Codex in-app browser for all browser observations. First read "
+                                     "gargli_status, then record the observed state under the same request and "
+                                     "snapshot using gargli_observe. Record missing host evidence separately. "
+                                     "This session cannot submit an official run or assign a verdict."
+                                     if getattr(self.tools, "in_app_only", False) else INSTRUCTIONS),
             }
         if method not in ("tools/list", "tools/call"):
             raise RpcError(-32601, "Method not found")
@@ -94,11 +99,11 @@ class Connection:
         if method == "tools/list":
             if "cursor" in params:
                 raise RpcError(-32602, "Unknown tools cursor")
-            return {"tools": TOOLS}
+            return {"tools": self.catalog}
 
         name = params.get("name")
         args = params.get("arguments", {})
-        if not isinstance(name, str) or not any(tool["name"] == name for tool in TOOLS):
+        if not isinstance(name, str) or not any(tool["name"] == name for tool in self.catalog):
             raise RpcError(-32602, "Unknown tool")
         if not isinstance(args, dict) or "task" in params:
             raise RpcError(-32602, "Expected object arguments for a synchronous tool call")
@@ -287,9 +292,10 @@ def serve(session, incoming, outgoing):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="gargli-mcp", description=__doc__)
     parser.add_argument("--config", required=True, type=Path, help="operator-selected local runner configuration")
+    parser.add_argument("--in-app-only", action="store_true", help="record observations without running any checkers")
     args = parser.parse_args(argv)
     try:
-        serve(ToolSession(args.config), sys.stdin.buffer, sys.stdout.buffer)
+        serve(ToolSession(args.config, in_app_only=args.in_app_only), sys.stdin.buffer, sys.stdout.buffer)
     except BrokenPipeError:
         return 0
     except (ValueError, OSError, sqlite3.Error) as exc:
