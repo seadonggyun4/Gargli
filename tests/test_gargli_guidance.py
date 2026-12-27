@@ -8,6 +8,7 @@ from unittest.mock import Mock
 
 from gargli import guidance, png
 from gargli.mcp import Connection, _model_result
+from gargli.mcp_tools import TOOLS
 
 
 def screen(points):
@@ -61,7 +62,7 @@ class AgentGuidanceTests(unittest.TestCase):
                     row = record["result"]["items"][0]
                     del row["visual_evidence"]
                     row["progress_metrics"] = {"balance": {"value": value, "direction": "minimize", "min_delta": 1}}
-                tools = Mock()
+                tools = Mock(tools=TOOLS, in_app_only=False)
                 tools.call.return_value = {**new, "repair_guidance": guidance.describe(new, old)}
                 conn = Connection(tools)
                 conn.phase = "ready"
