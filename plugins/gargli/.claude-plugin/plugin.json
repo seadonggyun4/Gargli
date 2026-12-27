@@ -1,6 +1,6 @@
 {
   "name": "gargli",
-  "version": "0.11.0",
+  "version": "0.12.0",
   "description": "A QA engine for AI coding agents. Gargli checks the implementation against the design and product brief, then rechecks the agent’s fixes against the same criteria.",
   "author": {
     "name": "Gargli contributors",
