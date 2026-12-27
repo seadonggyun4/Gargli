@@ -6,7 +6,7 @@ Gargli's first priority is **checking the implemented frontend against the desig
 
 ## Available in the public release
 
-The latest public release as of December 7, 2026 is [0.11.0](https://github.com/seadonggyun4/Gargli/releases/tag/v0.11.0).
+[0.12.0 release](https://github.com/seadonggyun4/Gargli/releases/tag/v0.12.0)
 
 | Introduced in | What you can check |
 | --- | --- |
@@ -16,9 +16,7 @@ The latest public release as of December 7, 2026 is [0.11.0](https://github.com/
 | 0.9–0.10 | Connect the original brief and permitted HTML mockups to register required screens even when the functional checklist omits them. Exclude areas assigned to the CMS and compare pixels, layout and controls in the retained content. Reuse the same screen IDs and tolerances on a deployment. A required screen mismatch blocks an overall pass even when every functional check passes. [Design and CMS scope](design-scope.md) |
 | 0.11.0 | Group several required **local** observations under one requirement ID, such as the initial screen, the state reached by keyboard and the A4 output. Every state must match. Missing evidence leaves the requirement `UNVERIFIED`, with measured differences in other states retained in the details. [Multi-state verdicts](design-states.md#interpret-a-parent-result) |
 
-## Additional capabilities on main
-
-The table above lists the catalog releases.
+## New in 0.12.0
 
 | Area | What was added |
 | --- | --- |

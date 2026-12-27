@@ -24,7 +24,7 @@ Gargli checks the screens and behavior Codex or Claude builds against the design
 1. **Frontend design and requirements.** The agent turns the HTML mockup and product brief into a checklist. Check the rendered page against the design at the specified screen sizes, and exercise the interactions and states required by the brief.
 2. **Source implementation.** Run the project's existing tests on the submitted code to verify individual requirements. For example, an invalid login should return HTTP 401 without issuing a session cookie.
 
-The project checker supplies the business expectations and observations. Gargli ties them to the submitted version and decides which items pass, fail or still need evidence. The active agent makes the edit. [Core capabilities by release and branch](docs/core-scope.md)
+The project checker supplies the business expectations and observations. Gargli ties them to the submitted version and decides which items pass, fail or still need evidence. The active agent makes the edit. [Core capabilities by release](docs/core-scope.md)
 
 ## Architecture and design patterns
 
@@ -46,6 +46,10 @@ flowchart TD
 | Checker adapters | Adapters translate project test results and Playwright reports into per-item observations. A case with no observed result stays unverified. [Adapters](gargli/adapters.py) |
 | Run history and checkpoints | SQLite records the contract, submissions and results. Separate file checkpoints preserve recoverable target snapshots. [History](gargli/history.py) · [Checkpoints](gargli/checkpoints.py) |
 | Bounded feedback loop | Gargli compares individual items with the best retained run and returns evidence for the next edit. Stale or uncertain results, stalled progress and exhausted budgets can stop the loop. [Progress](gargli/progress.py) · [Repair guidance](gargli/guidance.py) |
+
+## Gargli 0.12.0 · Verify deployed responses and user actions
+
+Collect required states in batches within one submission and trace each response to the deployment that served it. Check keyboard outcomes and printed record order, with independent pixel limits for the preview and the issued PDF. [Deployment checks](docs/design-deployed-states.md) · [Keyboard and print checks](docs/design-reviewed-controls.md) · [In-app evidence requirements](docs/core-scope.md)
 
 ## Gargli 0.11.0 · Check every required screen state
 
