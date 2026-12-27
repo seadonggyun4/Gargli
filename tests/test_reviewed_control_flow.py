@@ -29,6 +29,12 @@ def page_html(attrs=''):
     return HTML.replace('_BUTTON_',BUTTON.format(attrs=attrs)).replace('_OTHER_',OTHER)
 
 
+def restorable_page(html, script):
+    # Avoid transient native pressed-state paint when comparing frames after a reset.
+    style = "<style>button{appearance:none;background:white;border:1px solid black}</style>"
+    return html.replace("</script>", script + "</script>" + style)
+
+
 def activate(name):
     return {"selector":"#switch","position":1,"role":"button","name":name,"visible_text":"▶ Next",
             "kind":"activate","key":"Enter","outcome":{"selector":"#stage","before":None,"after":"Stage two"}}
@@ -172,9 +178,6 @@ class ReviewedControlFlow(unittest.TestCase):
 
     def test_two_activations_verify_each_outcome_after_restoring_the_frozen_state(self):
         # Both controls deliberately write the same field, with distinguishable destinations.
-        # Native buttons can keep painting the pressed state briefly after Escape.
-        # Use a stable fill while preserving the real keyboard focus and activation.
-        style = "<style>button{appearance:none;background:white;border:1px solid black}</style>"
         script = """document.getElementById('other').addEventListener('click',()=>{
           document.getElementById('details').hidden=false;
           document.getElementById('stage').textContent='Keep this stage';
@@ -185,8 +188,8 @@ class ReviewedControlFlow(unittest.TestCase):
             document.activeElement.blur();
           }
         });"""
-        self.ref.write_text(page_html().replace("</script>", script+"</script>"+style), encoding="utf-8")
-        target = self.correct.replace("</script>", script+"</script>"+style)
+        self.ref.write_text(restorable_page(page_html(), script), encoding="utf-8")
+        target = restorable_page(self.correct, script)
         self.target.write_text(target,encoding="utf-8")
         expected = {"selector":"#other","position":2,"role":"button","kind":"activate","key":"Space",
                     "name":"Keep","visible_text":"Keep",

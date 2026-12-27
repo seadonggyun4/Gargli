@@ -41,8 +41,8 @@ document.addEventListener('click',e=>{
 });
 window.restoreState=()=>{details.hidden=true;stage.textContent='';document.activeElement.blur()};
 """
-        self.fixture.ref.write_text(reviewed.page_html().replace("</script>", self.script + "</script>"))
-        self.correct = self.fixture.correct.replace("</script>", self.script + "</script>")
+        self.fixture.ref.write_text(reviewed.restorable_page(reviewed.page_html(), self.script))
+        self.correct = reviewed.restorable_page(self.fixture.correct, self.script)
         self.fixture.target.write_text(self.correct)
         self.fixture.contract["reference_sha256"] = reviewed.digest(self.fixture.ref.read_bytes())
         second = {"selector":"#other", "position":2, "role":"button", "kind":"activate", "key":"Space",
